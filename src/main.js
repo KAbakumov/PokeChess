@@ -534,6 +534,17 @@ function activateLifeline(kind) {
     const res = applyFiftyFifty(app.state, color);
     if (res.ok) {
       app.state = res.state;
+      if (app.selectedSquare) {
+        const selPiece = app.state.board[app.selectedSquare.r]?.[app.selectedSquare.c];
+        if (selPiece && selPiece.color === app.localColor && !selPiece.frozenTurns) {
+          app.legalMovesForSelection = getLegalMovesForSquare(app.state, app.selectedSquare.r, app.selectedSquare.c);
+        } else {
+          app.selectedSquare = null;
+          app.legalMovesForSelection = [];
+        }
+      } else if (app.selectedCard) {
+        app.legalMovesForSelection = getLegalDeployMovesForCard(app.state, app.selectedCard);
+      }
       playFreeze();
       showToast(app.t('fiftyFiftyDone', { count: res.frozenSquares.length }), 3500);
       app.statusNotice = { text: app.t('fiftyFiftyDone', { count: res.frozenSquares.length }), tone: 'ice' };

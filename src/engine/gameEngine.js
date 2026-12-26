@@ -205,8 +205,9 @@ export function findKing(board, color) {
 /**
  * Checks whether (targetR, targetC) is attacked directly by `attackerColor`
  * with a standard capture OR a lethal elemental attack (against a 1-HP target).
- * Used for castling safety and King check detection. Ignores frozen state so
- * a 1-turn freeze never falsely creates "check immunity" that breaks chess rules.
+ * Used for castling safety and King check detection. Frozen pieces cannot move
+ * or attack during their upcoming turn, so they are skipped here — allowing the
+ * active player's King to approach and capture a frozen piece after it thaws.
  */
 export function isSquareAttacked(state, targetR, targetC, attackerColor, targetHp = 2, mudGrid = null) {
   const board = state.board;
@@ -215,7 +216,7 @@ export function isSquareAttacked(state, targetR, targetC, attackerColor, targetH
   for (let r = 0; r < 8; r++) {
     for (let c = 0; c < 8; c++) {
       const p = board[r][c];
-      if (!p || p.color !== attackerColor) continue;
+      if (!p || p.color !== attackerColor || p.frozenTurns > 0) continue;
       const inMud = mud[r][c];
 
       switch (p.type) {
@@ -415,6 +416,7 @@ export function generatePiecePseudoMoves(state, r, c, mudGrid = null) {
           const rook = board[homeRow][7];
           if (
             rook && rook.type === 'r' && rook.color === color && !rook.hasMoved &&
+            !rook.frozenTurns && !mud[homeRow][7] &&
             !board[homeRow][5] && !board[homeRow][6] &&
             !isSquareAttacked(state, homeRow, 5, opp, p.hp, mud) &&
             !isSquareAttacked(state, homeRow, 6, opp, p.hp, mud)
@@ -426,6 +428,7 @@ export function generatePiecePseudoMoves(state, r, c, mudGrid = null) {
           const rook = board[homeRow][0];
           if (
             rook && rook.type === 'r' && rook.color === color && !rook.hasMoved &&
+            !rook.frozenTurns && !mud[homeRow][0] &&
             !board[homeRow][1] && !board[homeRow][2] && !board[homeRow][3] &&
             !isSquareAttacked(state, homeRow, 3, opp, p.hp, mud) &&
             !isSquareAttacked(state, homeRow, 2, opp, p.hp, mud)
@@ -871,6 +874,12 @@ export function commitMove(state, move) {
 
   // Check game state for next player
   const opp = nextState.turn;
+  if (!findKing(nextState.board, opp)) {
+    nextState.status = 'checkmate';
+    nextState.winner = state.turn;
+    nextState.winReason = 'checkmate';
+    return { ok: true, state: nextState, events, move: matched };
+  }
   const oppInCheck = isKingInCheck(nextState, opp);
   const oppLegal = generateLegalMoves(nextState);
 
@@ -935,6 +944,7 @@ export function applyFiftyFifty(state, color, rng = Math.random) {
   next.lifelines[color].fiftyFifty = true;
   next.fiftyFiftyUsedThisTurn = true;
   next.frozenThisTurnBy = color;
+  next.status = isKingInCheck(next, color) ? 'check' : 'active';
 
   return { ok: true, state: next, frozenSquares };
 }

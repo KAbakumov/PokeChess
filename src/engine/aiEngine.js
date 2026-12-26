@@ -396,8 +396,19 @@ function pvs(ctx, state, depth, alpha, beta, ply, allowNull) {
 
   const inCheck = isKingInCheck(state, state.turn);
 
-  // Null-move pruning (R = 2 or 3)
+  // Null-move pruning (R = 2 or 3); disabled when frozen pieces exist so 1-turn freeze stays accurate
+  let hasFrozen = false;
   if (allowNull && !inCheck && depth >= 3 && ply > 0) {
+    outer: for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        if (state.board[r][c]?.frozenTurns > 0) {
+          hasFrozen = true;
+          break outer;
+        }
+      }
+    }
+  }
+  if (allowNull && !inCheck && !hasFrozen && depth >= 3 && ply > 0) {
     const nullState = {
       ...state,
       turn: oppositeColor(state.turn),

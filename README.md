@@ -134,5 +134,10 @@ npm start
 │   ├── styles/index.css        # Responsive tabletop theme & board/card/VFX styling
 │   └── tutorial/
 │       └── tutorialController.js # 6-stage interactive playable tutorial
-└── tests/engine.test.js        # Automated rule & Depth-10 AI test suite
+└── tests/                      # Comprehensive node:test edge-case suite
+    ├── chess-rules.test.js     # Standard chess, HP, castling, en passant, pins, mate/stalemate
+    ├── pokemon-rules.test.js   # Deploy, Jigglypuff, Graveler, Grimer, Pikachu, Charmander
+    ├── lifelines-freeze.test.js# 50:50 freeze/unfreeze, Contest Move, settlement edge cases
+    ├── penalty-physics.test.js # 3D Chapayev physics, persistent pawns, King knock-off & AI
+    └── ai-search.test.js       # Tactical chain awareness, freeze handling & Depth-10+ search
 ```
