@@ -105,16 +105,20 @@ function testGrimerMudAura() {
   console.log('✓ Grimer dynamic mud restricts adjacent pieces and clears when Grimer moves');
 }
 
-function testPikachuElectricSplash() {
+function testPikachuRecursiveChainLightning() {
+  // 1. Multi-hop unlimited chain: e4(Pika) -> e5(p) -> d6(n) -> c7(r,1hp->KO) -> b7(b) -> a6(p), plus friendly f5(p)
   const s = createInitialState();
   s.board = createEmptyBoard();
   s.board[7][4] = createPiece('k', 'w', 'wk');
   s.board[0][4] = createPiece('k', 'b', 'bk');
-  s.board[4][4] = createPiece('pikachu', 'w', 'wp'); // e4
-  s.board[3][4] = createPiece('p', 'b', 'bp'); // e5 (4 HP)
-  s.board[3][3] = createPiece('n', 'b', 'bn'); // d5 (2 HP)
-  s.board[3][5] = createPiece('r', 'b', 'br', true, { hp: 1 }); // f5 (1 HP -> dies!)
-  s.board[4][5] = createPiece('p', 'w', 'wpf'); // f4 (friendly -> loses 1 HP!)
+  s.board[4][4] = createPiece('pikachu', 'w', 'wp'); // e4 (does not conduct)
+  s.board[3][4] = createPiece('p', 'b', 'bp1'); // e5 (hop 0, 4 HP)
+  s.board[2][3] = createPiece('n', 'b', 'bn1'); // d6 (hop 1, 2 HP)
+  s.board[1][2] = createPiece('r', 'b', 'br1', true, { hp: 1 }); // c7 (hop 2, 1 HP -> KO!)
+  s.board[1][1] = createPiece('b', 'b', 'bb1'); // b7 (hop 3, 2 HP)
+  s.board[2][0] = createPiece('p', 'b', 'bp2'); // a6 (hop 4, 4 HP)
+  s.board[3][5] = createPiece('p', 'w', 'wpf'); // f5 (hop 1, friendly -> takes 1 HP!)
+  s.board[6][0] = createPiece('p', 'b', 'iso'); // a2 (isolated -> untouched!)
 
   const moves = getLegalMovesForSquare(s, 4, 4);
   const shock = moves.find((m) => m.kind === 'pikachu_attack' && m.target.r === 3 && m.target.c === 4);
@@ -123,11 +127,67 @@ function testPikachuElectricSplash() {
   assert.ok(res.ok);
   assert.strictEqual(res.state.board[4][4].type, 'pikachu', 'Pikachu stays in place');
   assert.strictEqual(res.state.board[4][4].hp, 2, 'Pikachu does NOT conduct electricity');
-  assert.strictEqual(res.state.board[3][4].hp, 3, 'Enemy Pawn drops 4 -> 3 HP');
-  assert.strictEqual(res.state.board[3][3].hp, 1, 'Adjacent enemy Knight drops 2 -> 1 HP');
-  assert.strictEqual(res.state.board[3][5], null, '1-HP Rook dies from splash');
-  assert.strictEqual(res.state.board[4][5].hp, 3, 'Friendly Pawn adjacent to target also loses 1 HP');
-  console.log('✓ Pikachu stays in place, damages target + all adjacent (friendly & enemy), self immune');
+  assert.strictEqual(res.state.board[3][4].hp, 3, 'Hop 0 enemy Pawn drops 4 -> 3 HP');
+  assert.strictEqual(res.state.board[2][3].hp, 1, 'Hop 1 enemy Knight drops 2 -> 1 HP');
+  assert.strictEqual(res.state.board[1][2], null, 'Hop 2 1-HP Rook dies from recursive chain');
+  assert.strictEqual(res.state.board[1][1].hp, 1, 'Hop 3 enemy Bishop drops 2 -> 1 HP');
+  assert.strictEqual(res.state.board[2][0].hp, 3, 'Hop 4 enemy Pawn drops 4 -> 3 HP');
+  assert.strictEqual(res.state.board[3][5].hp, 3, 'Friendly Pawn adjacent to chain also loses 1 HP');
+  assert.strictEqual(res.state.board[6][0].hp, 4, 'Isolated piece stays untouched');
+  assert.ok(res.events.damaged.some((d) => d.r === 2 && d.c === 0 && d.hop === 4 && d.parent), 'Damage event records BFS hop & parent');
+
+  // 2. Another Pikachu placed in the middle acts as an insulator (takes no damage, blocks chain behind it)
+  const s2 = createInitialState();
+  s2.board = createEmptyBoard();
+  s2.board[7][4] = createPiece('k', 'w', 'wk');
+  s2.board[0][4] = createPiece('k', 'b', 'bk');
+  s2.board[4][4] = createPiece('pikachu', 'w', 'wp'); // e4
+  s2.board[3][4] = createPiece('p', 'b', 'bp1'); // e5
+  s2.board[2][4] = createPiece('pikachu', 'b', 'bpika'); // e6 (insulator!)
+  s2.board[1][4] = createPiece('q', 'b', 'bq_safe'); // e7 (behind Pikachu insulator)
+  // Cannot target enemy Pikachu directly
+  assert.ok(!getLegalMovesForSquare(s2, 4, 4).some((m) => m.kind === 'pikachu_attack' && m.target.r === 2 && m.target.c === 4));
+  const r2 = commitMove(s2, { kind: 'pikachu_attack', from: { r: 4, c: 4 }, target: { r: 3, c: 4 } });
+  assert.ok(r2.ok);
+  assert.strictEqual(r2.state.board[3][4].hp, 3, 'Direct target e5 damaged');
+  assert.strictEqual(r2.state.board[2][4].hp, 2, 'Insulator Pikachu e6 untouched');
+  assert.strictEqual(r2.state.board[1][4].hp, 2, 'Queen behind Pikachu e7 shielded!');
+
+  // 3. Self-check blocks attacking a chain that would kill own 1-HP King 4 hops away
+  const s3 = createInitialState();
+  s3.board = createEmptyBoard();
+  s3.board[7][0] = createPiece('k', 'w', 'wk', true, { hp: 1 }); // a1 (1 HP)
+  s3.board[0][7] = createPiece('k', 'b', 'bk');
+  s3.board[4][4] = createPiece('pikachu', 'w', 'wp'); // e4
+  s3.board[4][3] = createPiece('p', 'b', 'bp1'); // d4 (hop 0)
+  s3.board[5][2] = createPiece('p', 'w', 'wp1'); // c3 (hop 1)
+  s3.board[6][1] = createPiece('p', 'w', 'wp2'); // b2 (hop 2 -> adjacent to a1 King!)
+  assert.ok(!getLegalMovesForSquare(s3, 4, 4).some((m) => m.kind === 'pikachu_attack'), 'Cannot self-KO own 1-HP King via 3-hop chain');
+
+  // 4. isKingInCheck detects check on a 1-HP King connected 4 hops away to enemy Pikachu
+  const s4 = createInitialState();
+  s4.board = createEmptyBoard();
+  s4.board[7][0] = createPiece('k', 'w', 'wk', true, { hp: 1 }); // a1 (1 HP)
+  s4.board[0][7] = createPiece('k', 'b', 'bk');
+  s4.board[6][1] = createPiece('p', 'w', 'c1'); // b2
+  s4.board[5][2] = createPiece('p', 'w', 'c2'); // c3
+  s4.board[4][3] = createPiece('p', 'w', 'c3'); // d4
+  s4.board[3][4] = createPiece('pikachu', 'b', 'bp'); // e5 -> shocks d4 -> c3 -> b2 -> a1 King!
+  assert.strictEqual(isKingInCheck(s4, 'w'), true, '1-HP King in recursive chain from enemy Pikachu is in check');
+
+  // 5. AI picks profitable multi-hop enemy chain
+  const s5 = createInitialState();
+  s5.board = createEmptyBoard();
+  s5.board[7][7] = createPiece('k', 'w', 'wk');
+  s5.board[0][7] = createPiece('k', 'b', 'bk');
+  s5.board[4][4] = createPiece('pikachu', 'w', 'wp'); // e4
+  s5.board[3][4] = createPiece('p', 'b', 'b1'); // e5
+  s5.board[2][4] = createPiece('q', 'b', 'bq', true, { hp: 1 }); // e6 (1-HP Queen!)
+  s5.board[1][4] = createPiece('r', 'b', 'br', true, { hp: 1 }); // e7 (1-HP Rook!)
+  const aiPick = findBestMove(s5, { minDepth: 2, maxDepth: 2, maxTimeMs: 1000 });
+  assert.strictEqual(aiPick.move?.kind, 'pikachu_attack', 'AI exploits profitable multi-hop chain to KO Queen + Rook');
+
+  console.log('✓ Pikachu recursive unlimited chain lightning, insulator blocking, check detection & AI chain tactics');
 }
 
 function testCharmanderDiagramAndAttack() {
@@ -267,7 +327,7 @@ testPokemonDeployOnlyOnFirstRowEmpty();
 testJigglypuffNonAttacking();
 testGravelerPush();
 testGrimerMudAura();
-testPikachuElectricSplash();
+testPikachuRecursiveChainLightning();
 testCharmanderDiagramAndAttack();
 testFiftyFiftyFreeze();
 testContestMoveAndCheckmate();

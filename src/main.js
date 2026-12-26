@@ -224,10 +224,11 @@ function triggerMoveVfx(move, events) {
   }
 
   if (app.vfxBeam) {
+    const duration = app.vfxBeam.type === 'electric' ? 950 : 680;
     setTimeout(() => {
       app.vfxBeam = null;
       render();
-    }, 680);
+    }, duration);
   }
 }
 
@@ -1241,6 +1242,7 @@ function renderBoardGrid(flipped) {
   const cols = flipped ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
 
   const moveSet = new Map();
+  const chainWarnSet = new Set();
   if (app.pushPhase) {
     for (const m of app.pushPhase.destMoves) {
       moveSet.set(`${m.to.r},${m.to.c}`, 'push_dest');
@@ -1255,6 +1257,10 @@ function renderBoardGrid(flipped) {
         moveSet.set(`${m.target.r},${m.target.c}`, 'push_target');
       } else if (m.kind === 'pikachu_attack') {
         moveSet.set(`${m.target.r},${m.target.c}`, 'electric');
+        const chain = getPikachuAffectedSquares(board, m.target.r, m.target.c);
+        for (const sq of chain) {
+          if (!sq.direct) chainWarnSet.add(`${sq.r},${sq.c}`);
+        }
       } else if (m.kind === 'charmander_attack') {
         moveSet.set(`${m.target.r},${m.target.c}`, 'fire');
       } else if (m.kind === 'capture' || m.kind === 'en_passant') {
@@ -1281,6 +1287,7 @@ function renderBoardGrid(flipped) {
       const isMuddy = mud[r][c];
       const isFrozen = piece && piece.frozenTurns > 0;
       const marker = moveSet.get(`${r},${c}`);
+      const isChainWarn = chainWarnSet.has(`${r},${c}`) && marker !== 'electric';
       const tutPulse = app.mode === 'tutorial' && app.tutorialSpec?.highlightSquares?.some((s) => s.r === r && s.c === c);
 
       html += `
@@ -1298,6 +1305,7 @@ function renderBoardGrid(flipped) {
           ${marker === 'deploy' ? '<span class="sq-deploy-glow"></span>' : ''}
           ${marker === 'capture' ? '<span class="sq-attack-ring"></span>' : ''}
           ${marker === 'electric' ? '<span class="sq-attack-ring electric"></span>' : ''}
+          ${isChainWarn ? '<span class="sq-chain-warn"></span>' : ''}
           ${marker === 'fire' ? '<span class="sq-attack-ring fire"></span>' : ''}
           ${marker === 'push_target' || marker === 'push_dest' ? '<span class="sq-push-ring"></span>' : ''}
           ${tutPulse ? '<span class="sq-tutorial-pulse"></span>' : ''}
@@ -1324,6 +1332,17 @@ function renderBoardVfxSvg(flipped) {
     const x = ((flipped ? 7 - pos.c : pos.c) + 0.5) * 12.5;
     const y = ((flipped ? 7 - pos.r : pos.r) + 0.5) * 12.5;
     return { x, y };
+  };
+
+  const jaggedBolt = (p1, p2, stroke, width, jitter = 3.2) => {
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const m1 = { x: p1.x + dx * 0.33 + nx * jitter * 0.7, y: p1.y + dy * 0.33 + ny * jitter * 0.7 };
+    const m2 = { x: p1.x + dx * 0.67 - nx * jitter * 0.7, y: p1.y + dy * 0.67 - ny * jitter * 0.7 };
+    return `<polyline points="${p1.x},${p1.y} ${m1.x},${m1.y} ${m2.x},${m2.y} ${p2.x},${p2.y}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-linecap="round" stroke-linejoin="round"/>`;
   };
 
   let inner = '';
@@ -1353,13 +1372,19 @@ function renderBoardVfxSvg(flipped) {
     const a = toXY(app.vfxBeam.from);
     const b = toXY(app.vfxBeam.target);
     if (app.vfxBeam.type === 'electric') {
-      const mx = (a.x + b.x) / 2 + (Math.random() - 0.5) * 6;
-      const my = (a.y + b.y) / 2 + (Math.random() - 0.5) * 6;
-      inner += `<polyline points="${a.x},${a.y} ${mx},${my} ${b.x},${b.y}" fill="none" stroke="#fde047" stroke-width="1.8" stroke-linecap="round"/>`;
+      // Primary bolt from Pikachu to direct target
+      inner += jaggedBolt(a, b, '#ffffff', 2.4, 2.8);
+      inner += jaggedBolt(a, b, '#fde047', 1.5, 2.8);
+      inner += `<circle cx="${b.x}" cy="${b.y}" r="4.6" fill="rgba(253,224,71,0.35)" stroke="#fde047" stroke-width="1.1"/>`;
+      // Recursive chain bolts along exact BFS parent edges
       for (const sp of app.vfxBeam.splash || []) {
         const spXY = toXY(sp);
-        inner += `<line x1="${b.x}" y1="${b.y}" x2="${spXY.x}" y2="${spXY.y}" stroke="#7dd3fc" stroke-width="1.2" stroke-dasharray="2 1"/>`;
-        inner += `<circle cx="${spXY.x}" cy="${spXY.y}" r="4.2" fill="rgba(253,224,71,0.35)" stroke="#fde047" stroke-width="0.9"/>`;
+        if (sp.parent) {
+          const parXY = toXY(sp.parent);
+          inner += jaggedBolt(parXY, spXY, '#38bdf8', 2.0, 2.4);
+          inner += jaggedBolt(parXY, spXY, '#fde047', 1.0, 2.4);
+        }
+        inner += `<circle cx="${spXY.x}" cy="${spXY.y}" r="4.2" fill="rgba(56,189,248,0.28)" stroke="#fde047" stroke-width="0.95"/>`;
       }
     } else if (app.vfxBeam.type === 'fire') {
       const cx = (a.x + b.x) / 2;

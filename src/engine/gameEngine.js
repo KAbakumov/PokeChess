@@ -265,18 +265,24 @@ export function isSquareAttacked(state, targetR, targetC, attackerColor, targetH
         }
         case 'pikachu': {
           if (targetHp <= 1) {
-            // Direct shock on target if adjacent to pikachu, OR splash via any piece
-            // adjacent to both pikachu and target (target must be opponent of attacker).
-            if (Math.max(Math.abs(r - targetR), Math.abs(c - targetC)) === 1) return true;
-            // Check splash: if there's any opponent piece adjacent to pikachu that is also adjacent to target
+            // Recursive unlimited-length chain through any adjacent conductive opponent piece
+            const targetOccupied = Boolean(board[targetR][targetC]);
+            if (!targetOccupied && Math.max(Math.abs(r - targetR), Math.abs(c - targetC)) === 1) {
+              return true;
+            }
             for (const [dr, dc] of DIRS_8) {
               const mr = r + dr;
               const mc = c + dc;
               if (!inBounds(mr, mc)) continue;
               const mid = board[mr][mc];
-              if (mid && mid.color !== attackerColor) {
-                if (Math.max(Math.abs(mr - targetR), Math.abs(mc - targetC)) === 1) {
-                  return true;
+              if (mid && mid.color !== attackerColor && mid.type !== 'pikachu') {
+                const chain = getPikachuAffectedSquares(board, mr, mc);
+                if (targetOccupied) {
+                  if (chain.some((sq) => sq.r === targetR && sq.c === targetC)) return true;
+                } else {
+                  if (chain.some((sq) => Math.max(Math.abs(sq.r - targetR), Math.abs(sq.c - targetC)) === 1)) {
+                    return true;
+                  }
                 }
               }
             }
@@ -495,13 +501,13 @@ export function generatePiecePseudoMoves(state, r, c, mudGrid = null) {
         moves.push({ kind: 'move', from: { r, c }, to: { r: nr, c: nc } });
       }
     }
-    // Electric attack: target any adjacent opponent piece
+    // Electric attack: target any adjacent conductive (non-Pikachu) opponent piece
     for (const [dr, dc] of DIRS_8) {
       const tr = r + dr;
       const tc = c + dc;
       if (!inBounds(tr, tc)) continue;
       const target = board[tr][tc];
-      if (target && target.color === opp) {
+      if (target && target.color === opp && target.type !== 'pikachu') {
         moves.push({
           kind: 'pikachu_attack',
           from: { r, c },
@@ -565,21 +571,39 @@ export function generateDeployMoves(state, color = state.turn) {
 }
 
 /**
- * Returns a list of squares damaged by Pikachu attacking `target`, excluding all Pikachu.
+ * Returns all squares damaged by Pikachu's recursive unlimited-length chain lightning
+ * starting at `(targetR, targetC)`. Every piece conducts electricity to all 8-way
+ * adjacent pieces (friendly or enemy), EXCEPT Pikachu, which does not conduct electricity.
+ * Entries are ordered by BFS hop distance and include `parent` for drawing the chain tree.
  */
 export function getPikachuAffectedSquares(board, targetR, targetC) {
+  if (!inBounds(targetR, targetC)) return [];
+  const start = board[targetR][targetC];
+  if (!start || start.type === 'pikachu') return [];
+
+  const visited = Array.from({ length: 8 }, () => Array(8).fill(false));
+  const queue = [{ r: targetR, c: targetC, direct: true, hop: 0, parent: null }];
+  visited[targetR][targetC] = true;
   const affected = [];
-  const center = board[targetR][targetC];
-  if (center && center.type !== 'pikachu') {
-    affected.push({ r: targetR, c: targetC, direct: true });
-  }
-  for (const [dr, dc] of DIRS_8) {
-    const nr = targetR + dr;
-    const nc = targetC + dc;
-    if (!inBounds(nr, nc)) continue;
-    const p = board[nr][nc];
-    if (p && p.type !== 'pikachu') {
-      affected.push({ r: nr, c: nc, direct: false });
+
+  for (let qi = 0; qi < queue.length; qi++) {
+    const cur = queue[qi];
+    affected.push(cur);
+    for (const [dr, dc] of DIRS_8) {
+      const nr = cur.r + dr;
+      const nc = cur.c + dc;
+      if (!inBounds(nr, nc) || visited[nr][nc]) continue;
+      const nextPiece = board[nr][nc];
+      if (nextPiece && nextPiece.type !== 'pikachu') {
+        visited[nr][nc] = true;
+        queue.push({
+          r: nr,
+          c: nc,
+          direct: false,
+          hop: cur.hop + 1,
+          parent: { r: cur.r, c: cur.c },
+        });
+      }
     }
   }
   return affected;
@@ -662,6 +686,8 @@ export function applyMoveRaw(state, move, { fast = false } = {}) {
         pieceType: victim.type,
         color: victim.color,
         direct: sq.direct,
+        hop: sq.hop,
+        parent: sq.parent,
       });
       if (victim.hp <= 0) {
         events.captured.push({ ...victim, r: sq.r, c: sq.c });

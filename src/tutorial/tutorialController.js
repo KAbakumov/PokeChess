@@ -39,14 +39,16 @@ export function buildTutorialStage(stageIndex) {
   }
 
   if (stageIndex === 1) {
-    // Stage 2: HP & Pikachu chain lightning splash damage
+    // Stage 2: HP & Pikachu recursive chain lightning (unlimited length)
     base.board[7][4] = createPiece('k', 'w', 'tw_k');
     base.board[0][4] = createPiece('k', 'b', 'tb_k');
-    base.board[4][4] = createPiece('pikachu', 'w', 'tw_pika'); // e4
-    base.board[3][4] = createPiece('p', 'b', 'tb_pe5'); // e5 (4 HP)
-    base.board[3][3] = createPiece('n', 'b', 'tb_nd5', true, { hp: 2 }); // d5 (splash)
-    base.board[3][5] = createPiece('r', 'b', 'tb_rf5', true, { hp: 1 }); // f5 (1 HP -> KO!)
-    base.board[4][5] = createPiece('p', 'w', 'tw_pf4'); // f4 (friendly splash)
+    base.board[4][4] = createPiece('pikachu', 'w', 'tw_pika'); // e4 (does not conduct)
+    base.board[3][4] = createPiece('p', 'b', 'tb_pe5'); // e5 (hop 0, 4 HP)
+    base.board[2][3] = createPiece('n', 'b', 'tb_nd6', true, { hp: 2 }); // d6 (hop 1)
+    base.board[1][2] = createPiece('r', 'b', 'tb_rc7', true, { hp: 1 }); // c7 (hop 2 -> KO!)
+    base.board[1][1] = createPiece('b', 'b', 'tb_bb7', true, { hp: 2 }); // b7 (hop 3)
+    base.board[3][5] = createPiece('p', 'w', 'tw_pf5'); // f5 (hop 1, friendly splash!)
+    base.board[5][0] = createPiece('p', 'b', 'tb_pa3'); // a3 (isolated — untouched)
     return {
       stageIndex: 1,
       state: base,

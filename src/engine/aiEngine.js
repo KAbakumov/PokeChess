@@ -227,7 +227,7 @@ export function evaluateState(state) {
         val -= p.type === 'q' ? 110 : 40;
       }
 
-      // Slight bonus for active Pokémon controlling center
+      // Slight bonus for active Pokémon controlling center / threatening isolated enemy clusters
       if (p.type === 'grimer') {
         // Count enemy pieces slowed by mud vs own
         let enemySlow = 0;
@@ -242,6 +242,30 @@ export function evaluateState(state) {
           }
         }
         val += enemySlow * 32 - ownSlow * 18;
+      } else if (p.type === 'pikachu') {
+        // Bonus for threatening an isolated conductive enemy chain without touching friendly pieces
+        let bestClusterBonus = 0;
+        for (const [dr, dc] of DIRS_8) {
+          const nr = r + dr;
+          const nc = c + dc;
+          if (nr < 0 || nr > 7 || nc < 0 || nc > 7) continue;
+          const adj = board[nr][nc];
+          if (adj && adj.color !== p.color && adj.type !== 'pikachu') {
+            const chain = getPikachuAffectedSquares(board, nr, nc);
+            let enemies = 0;
+            let friendlies = 0;
+            for (const sq of chain) {
+              const cp = board[sq.r][sq.c];
+              if (!cp) continue;
+              if (cp.color === p.color) friendlies++;
+              else enemies++;
+            }
+            if (friendlies === 0 && enemies > 1) {
+              bestClusterBonus = Math.max(bestClusterBonus, (enemies - 1) * 22);
+            }
+          }
+        }
+        val += bestClusterBonus;
       }
 
       score += sign * val;
@@ -272,10 +296,14 @@ function scoreMoveOrdering(state, move, ttMoveKey, killers, history) {
     for (const sq of affected) {
       const p = board[sq.r][sq.c];
       if (!p) continue;
+      if (p.type === 'k' && p.hp <= 1 && p.color === state.turn) {
+        ev -= MATE_SCORE;
+        continue;
+      }
       const dmgVal = p.hp <= 1 ? (PIECE_VALUE[p.type] ?? 100) : (PIECE_VALUE[p.type] ?? 100) * 0.42;
-      ev += p.color === state.turn ? -dmgVal * 1.1 : dmgVal;
+      ev += p.color === state.turn ? -dmgVal * 1.2 : dmgVal;
     }
-    s += ev > 0 ? 350_000 + ev : -50_000 + ev;
+    s += ev > 0 ? 380_000 + ev : -120_000 + ev;
   } else if (move.kind === 'charmander_attack') {
     const victim = board[move.target.r]?.[move.target.c];
     if (victim) {
@@ -323,15 +351,15 @@ function quiescence(ctx, state, alpha, beta, qDepth) {
   if (alpha < standPat) alpha = standPat;
   if (qDepth <= 0) return standPat;
 
-  const moves = generateLegalMoves(state).filter(isTacticalMove);
-  moves.sort((a, b) =>
-    scoreMoveOrdering(state, b, '', null, ctx.history) -
-    scoreMoveOrdering(state, a, '', null, ctx.history)
-  );
+  const moves = generateLegalMoves(state)
+    .filter(isTacticalMove)
+    .map((m) => ({ m, s: scoreMoveOrdering(state, m, '', null, ctx.history) }))
+    .filter(({ m, s }) => m.kind !== 'pikachu_attack' || s >= 0);
+  moves.sort((a, b) => b.s - a.s);
 
   const cap = Math.min(moves.length, 10);
   for (let i = 0; i < cap; i++) {
-    const move = moves[i];
+    const move = moves[i].m;
     const { nextState } = applyMoveRaw(state, move, { fast: true });
     const score = -quiescence(ctx, nextState, -beta, -alpha, qDepth - 1);
     if (ctx.aborted) return 0;

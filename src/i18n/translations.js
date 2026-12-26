@@ -148,7 +148,7 @@ export const TRANSLATIONS = {
       jigglypuff: { name: 'Jigglypuff', hp: 2, role: 'Blocker', desc: 'Slides any distance in 8 directions like a Queen, but CANNOT attack. Use it to block lanes, shield your King, or hold space.' },
       graveler: { name: 'Graveler', hp: 2, role: 'Mover / Pusher', desc: 'Moves 1 adjacent cell. Cannot attack. Ability: push ANY adjacent piece (yours or enemy) 1 cell in any direction into an empty square!' },
       grimer: { name: 'Grimer', hp: 2, role: 'Mud Control', desc: 'Moves 1 adjacent cell. Cannot attack. Passive: all 8 surrounding cells are muddy—any piece inside mud can only move 1 step until Grimer moves away.' },
-      pikachu: { name: 'Pikachu', hp: 2, role: 'Chain Lightning', desc: 'Walks 1–2 cells in any direction (empty). Attacks an adjacent enemy in place with electricity: target and ALL pieces adjacent to the target lose 1 HP (Pikachu is immune!).' },
+      pikachu: { name: 'Pikachu', hp: 2, role: 'Chain Lightning', desc: 'Walks 1–2 cells in any direction (empty). Attacks an adjacent enemy in place with electricity: shocks the target and RECURSIVELY chains to ALL connected adjacent pieces of unlimited length (friendly & enemy), each losing 1 HP. Pikachu itself does NOT conduct electricity.' },
       charmander: { name: 'Charmander', hp: 2, role: 'Ranged Fire', desc: 'Walks 1–2 cells orthogonally (+ shape). Attacks in place at Knight L-shape squares with fire, dealing 1 HP damage over blockers.' },
     },
 
@@ -194,8 +194,8 @@ export const TRANSLATIONS = {
         body: 'Pokémon sit in your card hand. Click the glowing Pikachu card below and place it on the empty cell d1 on your first row!',
       },
       {
-        title: '2/6 — HP & Chain Lightning',
-        body: 'Pawns have 4 HP, pieces have 2 HP. Click your Pikachu on e4 and shock the enemy Pawn on e5 — notice the splash lightning hits ALL adjacent pieces (even yours, except Pikachu)!',
+        title: '2/6 — HP & Recursive Chain Lightning',
+        body: 'Pawns have 4 HP, pieces have 2 HP. Click your Pikachu on e4 and shock the enemy Pawn on e5 — lightning conducts recursively along ALL adjacent pieces (e5 → d6 → c7 → b7 and your Pawn on f5)! Only Pikachu does not conduct electricity.',
       },
       {
         title: '3/6 — Charmander Fire (L-Shape)',
@@ -332,7 +332,7 @@ export const TRANSLATIONS = {
       jigglypuff: { name: 'Джигглипафф', hp: 2, role: 'Блокиратор', desc: 'Ходит как ферзь на любое расстояние во все стороны, но НЕ атакует. Нужен для перекрытия линий и защиты.' },
       graveler: { name: 'Гравелер', hp: 2, role: 'Толкатель', desc: 'Ходит на 1 соседнюю клетку. Не атакует. Способность: сдвинуть ЛЮБУЮ соседнюю фигуру на 1 пустую клетку!' },
       grimer: { name: 'Граймер', hp: 2, role: 'Контроль грязи', desc: 'Ходит на 1 соседнюю клетку. Не атакует. Все 8 клеток вокруг — грязные: фигуры в них ходят лишь на 1 клетку.' },
-      pikachu: { name: 'Пикачу', hp: 2, role: 'Цепная молния', desc: 'Ходит на 1–2 пустые клетки в любом направлении. Бьёт молнией с места по соседнему врагу: цель и ВСЕ соседние фигуры (кроме Пикачу!) теряют 1 HP.' },
+      pikachu: { name: 'Пикачу', hp: 2, role: 'Цепная молния', desc: 'Ходит на 1–2 пустые клетки в любом направлении. Бьёт молнией с места по соседнему врагу: удар РЕКУРСИВНО проходит по ВСЕМ соединённым соседним фигурам любой длины (своим и чужим), снимая по 1 HP. Сам Пикачу НЕ проводит электричество.' },
       charmander: { name: 'Чармандер', hp: 2, role: 'Дальний огонь', desc: 'Ходит на 1–2 пустые клетки крестом (+). Атакует огнём с места по траектории коня (буквой «Г»), снимая 1 HP.' },
     },
 
@@ -378,8 +378,8 @@ export const TRANSLATIONS = {
         body: 'Покемоны лежат у вас в руке. Нажмите на светящуюся карту Пикачу и поставьте его на пустую клетку d1 на первой линии!',
       },
       {
-        title: '2/6 — HP и цепная молния',
-        body: 'У пешки 4 HP, у остальных — 2 HP. Нажмите на Пикачу (e4) и ударьте вражескую пешку (e5) — молния заденет ВСЕХ соседей (кроме самого Пикачу)!',
+        title: '2/6 — HP и рекурсивная цепная молния',
+        body: 'У пешки 4 HP, у остальных — 2 HP. Нажмите на Пикачу (e4) и ударьте вражескую пешку (e5) — молния рекурсивно пройдёт по ВСЕЙ цепи соседей (e5 → d6 → c7 → b7 и вашей пешке f5)! Только Пикачу не проводит электричество.',
       },
       {
         title: '3/6 — Огонь Чармандера (буквой «Г»)',
