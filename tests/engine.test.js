@@ -14,6 +14,7 @@ import {
   resolveContestResult,
 } from '../src/engine/gameEngine.js';
 import { findBestMove } from '../src/engine/aiEngine.js';
+import { computeAIShot, simulateShotHeadless } from '../src/penalty/penalty3d.js';
 
 function testInitialHPAndCards() {
   const s = createInitialState();
@@ -210,6 +211,57 @@ function testDepth10AI() {
   console.log(`✓ Depth-10 AI search succeeded: depth=${res.depth}, nodes=${res.nodes}, time=${dt}ms`);
 }
 
+function testChapayevPhysicsAndAI() {
+  // 1. Fired moderate pawn stays on the board and is marked used
+  const moderate = simulateShotHeadless({ pawnX: -2.0, kingX: 2.5, vx: 0, vz: -8.0, spin: 4.0 });
+  assert.strictEqual(moderate.scored, false, 'Miss leaves King standing without scoring');
+  assert.strictEqual(moderate.pawn.used, true, 'Fired pawn is marked used');
+  assert.strictEqual(moderate.pawn.offBoard, false, 'Moderate shot pawn stays on board');
+  assert.strictEqual(moderate.king.toppled, false, 'Untouched King remains upright');
+  assert.strictEqual(moderate.king.offBoard, false, 'Untouched King stays on board');
+
+  // 2. Weak grazing tap nudges King (-3.2 -> ~-3.97) without knocking it over/off -> no score
+  const nudge = simulateShotHeadless({ pawnX: 0, kingX: 0, vx: 0, vz: -9.0 });
+  assert.strictEqual(nudge.scored, false, 'Weak tap that leaves King standing does not score');
+  assert.ok(nudge.king.z < -3.3, 'King visibly slid from the nudge');
+  assert.strictEqual(nudge.king.toppled, false, 'King remains standing after weak nudge');
+  assert.strictEqual(nudge.king.offBoard, false, 'King remains on board after weak nudge');
+
+  // 3. Strong direct hit knocks King down or off the board -> scores!
+  const strong = simulateShotHeadless({ pawnX: 0, kingX: 0, vx: 0, vz: -22.0, spin: 2.5 });
+  assert.strictEqual(strong.scored, true, 'Strong direct hit knocks King down or off board');
+  assert.ok(strong.king.toppled || strong.king.offBoard, 'King either toppled or went off board');
+
+  // 4. AI shots reach the King row and achieve a fair knock-off rate (25%-85% across 40 trials)
+  let seed = 1234567;
+  const rng = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  let aiHits = 0;
+  const trials = 40;
+  for (let i = 0; i < trials; i++) {
+    const kx = -2.8 + rng() * 5.6;
+    const pawns = [-2.8, -1.4, 0, 1.4, 2.8].map((x, idx) => ({
+      idx, x, z: 3.2, radius: 0.36, used: false, offBoard: false,
+    }));
+    const shot = computeAIShot(pawns, { x: kx, z: -3.2 }, rng);
+    assert.ok(shot, 'AI computed a valid shot');
+    const sim = simulateShotHeadless({
+      pawnX: pawns[shot.pawnIndex].x,
+      kingX: kx,
+      kingZ: -3.2,
+      vx: shot.vx,
+      vz: shot.vz,
+      spin: shot.spin,
+    });
+    if (sim.scored) aiHits++;
+  }
+  const hitRate = aiHits / trials;
+  assert.ok(hitRate >= 0.25 && hitRate <= 0.85, `Expected fair AI knock-off rate in [0.25, 0.85], got ${hitRate}`);
+  console.log(`✓ Chapayev 3D physics: persistent pawns, knock-off scoring & AI hit rate (${aiHits}/${trials} = ${Math.round(hitRate * 100)}%)`);
+}
+
 testInitialHPAndCards();
 testPokemonDeployOnlyOnFirstRowEmpty();
 testJigglypuffNonAttacking();
@@ -220,5 +272,6 @@ testCharmanderDiagramAndAttack();
 testFiftyFiftyFreeze();
 testContestMoveAndCheckmate();
 testOneHpKingCheckByCharmander();
+testChapayevPhysicsAndAI();
 testDepth10AI();
-console.log('\nAll 11 PokéChess Arena engine & AI tests passed!');
+console.log('\nAll 12 PokéChess Arena engine, physics & AI tests passed!');

@@ -466,7 +466,10 @@ function handleWsMessage(msg) {
 
   if (msg.type === 'penalty_shot_replay') {
     if (msg.shooter !== app.localColor && app.penaltyController) {
-      app.penaltyController.firePawn(msg.pawnIndex, msg.vx, msg.vz, { isRemote: true });
+      app.penaltyController.firePawn(msg.pawnIndex, msg.vx, msg.vz, {
+        isRemote: true,
+        spin: Number(msg.spin) || 0,
+      });
     }
     return;
   }
@@ -574,6 +577,7 @@ function openLocalPenalty(reason, initiatedBy, isPractice = false) {
     shotsRemaining: { w: 5, b: 5 },
     scores: { w: 0, b: 0 },
     kingX: randomKingX(),
+    kingZ: -3.2,
     winner: null,
     overtime: false,
     batchKey: `${initiatedBy}_first_1`,
@@ -585,11 +589,14 @@ function openLocalPenalty(reason, initiatedBy, isPractice = false) {
 function syncRemotePenalty(pen) {
   const wasOpen = app.penaltyOpen;
   const prevBatch = app.penaltySession?.batchKey;
+  const prevScoreTotal = (app.penaltySession?.scores?.w || 0) + (app.penaltySession?.scores?.b || 0);
+  const newScoreTotal = (pen.scores?.w || 0) + (pen.scores?.b || 0);
   const batchKey = `${pen.currentShooter}_${pen.turnStage}_${pen.round}`;
   app.penaltyOpen = true;
   app.penaltySession = {
     mode: 'multiplayer',
     ...pen,
+    kingZ: pen.kingZ ?? -3.2,
     batchKey,
   };
   if (!wasOpen) {
@@ -601,11 +608,14 @@ function syncRemotePenalty(pen) {
       shooterColor: pen.currentShooter,
       pawnCount: count,
       kingX: pen.kingX,
+      kingZ: pen.kingZ ?? -3.2,
       interactive: pen.currentShooter === app.localColor,
     });
     renderPenaltyHud();
   } else if (app.penaltyController) {
-    app.penaltyController.respawnKing(pen.kingX);
+    if (newScoreTotal > prevScoreTotal) {
+      app.penaltyController.respawnKing(pen.kingX, pen.kingZ ?? -3.2);
+    }
     app.penaltyController.setInteractive(pen.currentShooter === app.localColor && pen.phase === 'shoot');
     renderPenaltyHud();
   }
@@ -626,11 +636,11 @@ function mountPenalty3D() {
         app.ws?.send(JSON.stringify({ type: 'penalty_shot_launch', ...payload }));
       }
     },
-    onShotResult: ({ scored }) => {
+    onShotResult: (result) => {
       if (s.mode === 'multiplayer') {
-        app.ws?.send(JSON.stringify({ type: 'penalty_shot_result', scored }));
+        app.ws?.send(JSON.stringify({ type: 'penalty_shot_result', ...result }));
       } else {
-        advanceLocalPenalty(scored);
+        advanceLocalPenalty(result);
       }
     },
   });
@@ -638,25 +648,36 @@ function mountPenalty3D() {
     shooterColor: s.currentShooter,
     pawnCount: s.overtime ? 1 : 5,
     kingX: s.kingX,
+    kingZ: s.kingZ ?? -3.2,
     interactive: isMyShot,
   });
   renderPenaltyHud();
 }
 
-function advanceLocalPenalty(scored) {
+function advanceLocalPenalty(result) {
   const s = app.penaltySession;
   if (!s) return;
+  const scored = typeof result === 'object' ? Boolean(result.scored) : Boolean(result);
   const shooter = s.currentShooter;
   const opp = oppositeColor(shooter);
+  const shotsLeftBefore = s.shotsRemaining[shooter];
+  s.shotsRemaining[shooter] = Math.max(0, shotsLeftBefore - 1);
+
   if (scored) {
     s.scores[shooter] += 1;
     s.kingX = randomKingX();
+    s.kingZ = -3.2;
     app.penaltyMessage = app.t('penalty.hitKing');
-    if (app.penaltyController) app.penaltyController.respawnKing(s.kingX);
+    if (shotsLeftBefore > 1 && app.penaltyController) {
+      app.penaltyController.respawnKing(s.kingX, -3.2);
+    }
   } else {
+    if (result && typeof result === 'object' && typeof result.kingX === 'number') {
+      s.kingX = result.kingX;
+      s.kingZ = result.kingZ;
+    }
     app.penaltyMessage = app.t('penalty.missKing');
   }
-  s.shotsRemaining[shooter] = Math.max(0, s.shotsRemaining[shooter] - 1);
 
   // Practice mode single-player loop
   if (s.mode === 'practice') {

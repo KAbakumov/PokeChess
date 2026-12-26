@@ -142,18 +142,23 @@ function createPenaltySession(reason, initiatedBy, firstShooter) {
     shotsTaken: { w: 0, b: 0 },
     scores: { w: 0, b: 0 },
     kingX: randomKingX(),
+    kingZ: -3.2,
     winner: null,
     overtime: false,
     shotSeq: 0,
   };
 }
 
-function advancePenaltyAfterShot(penalty, scored) {
+function advancePenaltyAfterShot(penalty, scored, nextKingX, nextKingZ) {
   const shooter = penalty.currentShooter;
   const opp = oppositeColor(shooter);
   if (scored) {
     penalty.scores[shooter] += 1;
     penalty.kingX = randomKingX();
+    penalty.kingZ = -3.2;
+  } else if (typeof nextKingX === 'number' && typeof nextKingZ === 'number') {
+    penalty.kingX = nextKingX;
+    penalty.kingZ = nextKingZ;
   }
   penalty.shotsTaken[shooter] += 1;
   penalty.shotsRemaining[shooter] = Math.max(0, penalty.shotsRemaining[shooter] - 1);
@@ -168,6 +173,7 @@ function advancePenaltyAfterShot(penalty, scored) {
     penalty.turnStage = 'second';
     penalty.currentShooter = opp;
     penalty.kingX = randomKingX();
+    penalty.kingZ = -3.2;
     return penalty;
   }
 
@@ -185,6 +191,7 @@ function advancePenaltyAfterShot(penalty, scored) {
     penalty.currentShooter = penalty.firstShooter;
     penalty.shotsRemaining = { w: 1, b: 1 };
     penalty.kingX = randomKingX();
+    penalty.kingZ = -3.2;
     return penalty;
   }
 
@@ -192,6 +199,7 @@ function advancePenaltyAfterShot(penalty, scored) {
     penalty.turnStage = 'ot_second';
     penalty.currentShooter = opp;
     penalty.kingX = randomKingX();
+    penalty.kingZ = -3.2;
     return penalty;
   }
 
@@ -208,6 +216,7 @@ function advancePenaltyAfterShot(penalty, scored) {
     penalty.currentShooter = penalty.firstShooter;
     penalty.shotsRemaining = { w: 1, b: 1 };
     penalty.kingX = randomKingX();
+    penalty.kingZ = -3.2;
     return penalty;
   }
 
@@ -474,7 +483,9 @@ wss.on('connection', (ws) => {
         pawnIndex: Number(msg.pawnIndex) || 0,
         vx: Number(msg.vx) || 0,
         vz: Number(msg.vz) || 0,
+        spin: Number(msg.spin) || 0,
         kingX: pen.kingX,
+        kingZ: pen.kingZ ?? -3.2,
       });
       return;
     }
@@ -482,7 +493,9 @@ wss.on('connection', (ws) => {
     if (msg.type === 'penalty_shot_result') {
       const pen = boundRoom.penalty;
       if (!pen || !pen.active || pen.currentShooter !== boundColor) return;
-      advancePenaltyAfterShot(pen, Boolean(msg.scored));
+      const kx = typeof msg.kingX === 'number' ? msg.kingX : undefined;
+      const kz = typeof msg.kingZ === 'number' ? msg.kingZ : undefined;
+      advancePenaltyAfterShot(pen, Boolean(msg.scored), kx, kz);
       broadcast(boundRoom, {
         type: 'penalty_shot_scored',
         shooter: boundColor,
