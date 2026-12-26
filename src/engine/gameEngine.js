@@ -357,7 +357,10 @@ export function generatePiecePseudoMoves(state, r, c, mudGrid = null) {
           moves.push({ kind: 'capture', from: { r, c }, to: { r: r1, c: nc } });
         }
       } else if (state.enPassant && state.enPassant.r === r1 && state.enPassant.c === nc) {
-        moves.push({ kind: 'en_passant', from: { r, c }, to: { r: r1, c: nc } });
+        const epVictim = board[r][nc];
+        if (epVictim && epVictim.color === opp && epVictim.type === 'p') {
+          moves.push({ kind: 'en_passant', from: { r, c }, to: { r: r1, c: nc } });
+        }
       }
     }
   } else if (p.type === 'n') {
@@ -847,6 +850,9 @@ export function getLegalDeployMovesForCard(state, pokemonType) {
  * Commits a validated move with snapshot saving (for Contest Move) and status evaluation.
  */
 export function commitMove(state, move) {
+  if (state.status !== 'active' && state.status !== 'check') {
+    return { ok: false, error: 'GAME_OVER' };
+  }
   const legal = generateLegalMoves(state);
   const key = getMoveKey(move);
   const matched = legal.find((m) => getMoveKey(m) === key);
@@ -908,6 +914,9 @@ export function commitMove(state, move) {
  * 50:50 lifeline: freezes exactly half of opponent pieces for the opponent's next turn only.
  */
 export function applyFiftyFifty(state, color, rng = Math.random) {
+  if (state.status !== 'active' && state.status !== 'check') {
+    return { ok: false, error: 'GAME_OVER' };
+  }
   if (state.turn !== color || state.lifelines[color].fiftyFifty) {
     return { ok: false, error: 'LIFELINE_UNAVAILABLE' };
   }
@@ -960,17 +969,22 @@ export function canContestLastMove(state, challengerColor) {
 /**
  * Resolves a Contest Move penalty result.
  * If challenger wins: reverts the previous move and bans it for the opponent's retry.
+ * Preserves spent lifelines across both colors so winning a contest never refunds a spent lifeline.
  * If challenger loses: keeps the move (game ends if checkmate).
  */
 export function resolveContestResult(state, challengerColor, challengerWon) {
   if (challengerWon && state.preLastMoveSnapshot) {
     const reverted = cloneState(state.preLastMoveSnapshot, false);
     const bannedKey = getMoveKey(state.lastMove);
+    for (const c of ['w', 'b']) {
+      for (const k of ['callFriend', 'fiftyFifty', 'contest']) {
+        reverted.lifelines[c][k] = Boolean(reverted.lifelines[c][k] || state.lifelines[c][k]);
+      }
+    }
     reverted.lifelines[challengerColor].contest = true;
     reverted.bannedMoveKey = bannedKey;
     reverted.pendingContestOffer = false;
     reverted.preLastMoveSnapshot = null;
-    // Also preserve whether opponent spent 50:50 on that move? No, snapshot already captured their spent flag!
     // Re-evaluate check status
     const inCheck = isKingInCheck(reverted, reverted.turn);
     reverted.status = inCheck ? 'check' : 'active';

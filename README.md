@@ -137,6 +137,7 @@ npm start
 └── tests/                      # Comprehensive node:test edge-case suite
     ├── chess-rules.test.js     # Standard chess, HP, castling, en passant, pins, mate/stalemate
     ├── pokemon-rules.test.js   # Deploy, Jigglypuff, Graveler, Grimer, Pikachu, Charmander
+    ├── pokemon-interactions.test.js # Pairwise cross-interaction matrix across all skills
     ├── lifelines-freeze.test.js# 50:50 freeze/unfreeze, Contest Move, settlement edge cases
     ├── penalty-physics.test.js # 3D Chapayev physics, persistent pawns, King knock-off & AI
     └── ai-search.test.js       # Tactical chain awareness, freeze handling & Depth-10+ search

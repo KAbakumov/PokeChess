@@ -419,7 +419,11 @@ wss.on('connection', (ws) => {
       }
 
       if (kind === 'callFriend') {
-        if (boundRoom.state.turn !== boundColor || boundRoom.state.lifelines[boundColor].callFriend) {
+        if (
+          (boundRoom.state.status !== 'active' && boundRoom.state.status !== 'check') ||
+          boundRoom.state.turn !== boundColor ||
+          boundRoom.state.lifelines[boundColor].callFriend
+        ) {
           send(ws, { type: 'error', code: 'LIFELINE_UNAVAILABLE' });
           return;
         }

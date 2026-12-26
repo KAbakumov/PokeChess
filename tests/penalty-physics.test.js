@@ -15,7 +15,7 @@ describe('3D Chapayev Penalty Physics & AI Aim', () => {
   it('does not score on a weak nudge that slides the King without toppling or knocking it off', () => {
     const res = simulateShotHeadless({ pawnX: 0, kingX: 0, vx: 0, vz: -9.0 });
     assert.equal(res.scored, false);
-    assert.ok(res.king.z < -3.3, 'King visibly slid from impact');
+    assert.ok(res.king.z < -3.3);
     assert.equal(res.king.toppled, false);
     assert.equal(res.king.offBoard, false);
   });
@@ -27,7 +27,6 @@ describe('3D Chapayev Penalty Physics & AI Aim', () => {
   });
 
   it('uses resting fired pawns as physical obstacle pieces for ricochets', () => {
-    // Resting pawn sits directly between shooter and King — shooter collides with it
     const res = simulateShotHeadless({
       pawnX: 0,
       pawnZ: 3.2,
@@ -37,7 +36,22 @@ describe('3D Chapayev Penalty Physics & AI Aim', () => {
       vz: -16.0,
       extraPawns: [{ x: 0, z: 0.0, used: true }],
     });
-    assert.ok(res.pawns[1].z < -0.5, 'Obstacle pawn was physically propelled forward');
+    assert.ok(res.pawns[1].z < -0.5);
+  });
+
+  it('AI prefers an unblocked unused pawn lane over a blocked lane', () => {
+    const pawns = [
+      { idx: 0, x: 0.0, z: 3.2, radius: 0.36, used: false, offBoard: false },
+      { idx: 1, x: 0.0, z: 0.5, radius: 0.36, used: true, offBoard: false }, // blocks idx 0
+      { idx: 2, x: 2.8, z: 3.2, radius: 0.36, used: false, offBoard: false }, // clear lane
+    ];
+    const shot = computeAIShot(pawns, { x: 0.0, z: -3.2 }, () => 0.5);
+    assert.equal(shot.pawnIndex, 2, 'AI should pick clear lane pawn idx 2');
+  });
+
+  it('returns null when all pawns are already used', () => {
+    const pawns = [{ idx: 0, x: 0, z: 3.2, radius: 0.36, used: true, offBoard: false }];
+    assert.equal(computeAIShot(pawns, { x: 0, z: -3.2 }), null);
   });
 
   it('achieves a fair AI knock-off rate (25%-85% across 40 trials)', () => {
