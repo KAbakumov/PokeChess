@@ -1,0 +1,130 @@
+# PokéChess Arena
+
+**Play Live:** [https://pokechess-arena.cloud.run](https://pokechess-arena.cloud.run)
+
+**PokéChess Arena** is a mobile-friendly web game that combines classic Chess with **Pokémon cards**, **Hit Points (HP)**, *Who Wants to Be a Millionaire*-style **Lifelines** (including a Depth-10+ AI advisor), and a **3D Three.js "Chapayev" Penalty shootout** mini-game. Playable in both **English** and **Russian**, with **no time limit**.
+
+---
+
+## Features
+
+- **5 Collectible Pokémon Pieces** with bespoke card art, team-colored board tokens, and highlighted legal moves/abilities.
+- **Hit Points (HP) System** — Pawns act as 4-HP tanks; all other chess pieces and Pokémon have 2 HP.
+- **3 Once-Per-Game Lifelines** with confirmation popovers explaining each power before activation.
+- **3D "Chapayev" Physics Penalty Series** built with Three.js (plus automatic 2D Canvas fallback).
+- **No Time Limit** — Play casually or competitively at your own pace.
+- **Bilingual (English & Russian)** — Instant `EN` / `RU` switcher persisted in both cookies (`pokechess_lang`) and `localStorage`.
+- **Responsive Mobile & Desktop UI** with sound effects (mute toggle), live visual effects (chain lightning, fire arcs, mud aura, ice crystals, floating `-1 HP` / `KO!` damage), and a tabbed **Rules & Help** encyclopedia with 5×5 movement/attack diagrams.
+
+---
+
+## Game Rules
+
+### 1. Pokémon Cards & Deployment
+At the start of every match, both players receive the same **5 Pokémon cards**: **Jigglypuff**, **Graveler**, **Grimer**, **Pikachu**, and **Charmander**.
+
+Whenever your first row (**Rank 1** for White, **Rank 8** for Black) has an empty square, you may spend a **turn** to deploy one of your unplayed Pokémon cards onto any empty first-row cell (as long as it does not leave your King in check).
+
+| Pokémon | Move | Attack / Special Ability |
+| --- | --- | --- |
+| **Jigglypuff** | Slides any distance in all 8 directions (like a Queen). | Cannot attack. Used to block lanes, shield your King, and control space. |
+| **Graveler** | Moves 1 cell in any direction to an empty square. | Cannot attack. **Push:** Move any adjacent piece (yours or opponent's) by 1 cell in any direction to an empty square (cannot cause captures). |
+| **Grimer** | Moves 1 cell in any direction to an empty square. | Cannot attack. **Mud Aura:** All 8 cells around Grimer become **muddy**. Any piece standing in mud can only move to adjacent cells (1 step) until Grimer moves away (distant cells immediately clear). |
+| **Pikachu** | Walks 1–2 cells in any direction to an empty square. | **Chain Lightning:** Attacks an adjacent enemy piece **in place** (does not move on KO). The target **and all pieces adjacent to it** (friendly or enemy) lose **1 HP** — except Pikachu itself, which does not conduct electricity. |
+| **Charmander** | Walks 1–2 cells orthogonally (`+` shape) to an empty square. | **Ranged Fire:** Attacks **in place** along **Knight L-shape** squares over blockers, dealing **1 HP** damage to the target. |
+
+#### Charmander Movement & Attack Diagram
+`C` = Charmander, `W` = Walk (1–2 orthogonal), `H` = Hit with Fire (Knight L-shape):
+
+```text
+_ _ H W H _ _
+_ H _ W _ H _
+_ W W C W W _
+_ H _ W _ H _
+_ _ H W H _ _
+```
+
+### 2. Hit Points (HP)
+- **Pawn:** **4 HP**
+- **All other chess pieces** (King, Queen, Rook, Bishop, Knight) and **all 5 Pokémon:** **2 HP**
+- Standard chess captures eliminate a piece immediately regardless of remaining HP; Pikachu and Charmander deal **1 HP** damage per hit and stay on their square even when knocking a piece out.
+
+### 3. Lifelines (Once Per Game, Per Player)
+Each player can activate each lifeline **once per match** during their turn:
+
+- **Call a Friend** — Consults the built-in Web Worker AI (iterative-deepening Principal Variation Search with Zobrist transposition table, null-move pruning, and LMR) at **depth 10+** to recommend the strongest move aware of Pokémon, HP, mud, and rules. Does not consume your turn.
+- **50:50** — Randomly freezes **half** of the opponent's pieces for their **next turn only**. Frozen pieces display ice crystals and cannot move or attack until they thaw after that turn.
+- **Contest Move** *(gavel icon)* — Challenges the opponent's previous move (including **Checkmate!**) in a **3D Chapayev Penalty Series**. If you win, their move is **reversed** and banned for their retry so they must pick a different move.
+
+### 4. 3D "Chapayev" Penalty Series
+The penalty mini-game triggers in two scenarios:
+1. A player activates the **Contest Move** lifeline.
+2. When very few pieces remain or no meaningful progress can be made (low material, stalemate, or stagnation), players can agree to **Settle via Penalty Series**.
+
+**Penalty Rules:**
+- Played on a 3D Three.js chessboard with rigid-disc sliding & collision physics.
+- You get **5 pawns** lined up on your first row and **5 shots**; the opponent's **King** spawns randomly on the opposite first row.
+- Drag/flick a pawn (touch or mouse) with a live aiming arrow to knock the opponent's King. Each hit scores **+1 point** and respawns the King at a new random location.
+- Each player shoots all 5 pawns sequentially. Higher score wins; ties enter **sudden-death overtime** (1 extra pawn each per round until one player scores and the other misses).
+
+### 5. Endgame
+Matches end with **Checkmate**, resignation, or a **Penalty Series** settlement. Just like any other move, Checkmate can be contested once per game via the **Contest Move** lifeline.
+
+---
+
+## Game Modes
+
+- **Single Player vs AI** — Play against the Pokémon-aware AI (`Standard` and `Master` difficulty levels).
+- **Play with a Friend (Online Multiplayer)** — Create a private room and share the generated `/?room=CODE` link. Synced over WebSockets with **no time limit** and signed snapshot persistence for seamless reconnects.
+- **Interactive Tutorial** — A 6-stage hands-on walkthrough covering Pokémon deployment, HP & chain lightning, Charmander L-shape fire, mud & Graveler push, lifelines, and 3D Penalty.
+- **3D Penalty Practice** — Jump straight into the Chapayev physics shootout anytime.
+
+---
+
+## Local Development
+
+### Prerequisites
+- Node.js 22+
+
+### Commands
+```bash
+# Install dependencies
+npm install
+
+# Run automated rule & Depth-10 AI tests
+npm test
+
+# Start Vite dev server (proxies /ws and /api to port 8080)
+npm run dev
+
+# Build production bundle into dist/
+npm run build
+
+# Start production Express + WebSocket server (http://localhost:8080)
+npm start
+```
+
+---
+
+## Project Structure
+
+```text
+├── index.html                  # Entry HTML, mobile viewport, favicon & fonts
+├── server.js                   # Express static server + authoritative WebSocket rooms
+├── vite.config.js              # Vite bundler & dev proxy configuration
+├── public/assets/              # Bespoke illustrated artwork for the 5 Pokémon cards
+├── src/
+│   ├── main.js                 # UI controller, VFX, room links, modals & game flow
+│   ├── assets/piecesSvg.js     # Inline SVG chess pieces, Pokémon tokens & lifeline icons
+│   ├── audio/sfx.js            # Web Audio API sound effects synthesizer
+│   ├── engine/
+│   │   ├── gameEngine.js       # Isomorphic rules engine (HP, mud, push, lifelines, contest)
+│   │   ├── aiEngine.js         # Depth-10+ Alpha-Beta/PVS AI with Zobrist TT & LMR
+│   │   └── aiWorker.js         # Web Worker wrapper for non-blocking AI search
+│   ├── i18n/translations.js    # Complete English & Russian dictionary + cookie persistence
+│   ├── penalty/penalty3d.js    # Three.js 3D Chapayev physics mini-game (+ 2D fallback)
+│   ├── styles/index.css        # Responsive tabletop theme & board/card/VFX styling
+│   └── tutorial/
+│       └── tutorialController.js # 6-stage interactive playable tutorial
+└── tests/engine.test.js        # Automated rule & Depth-10 AI test suite
+```

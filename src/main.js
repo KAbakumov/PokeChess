@@ -1,0 +1,1763 @@
+/**
+ * PokéChess Arena — Main Application Entry
+ * Handles Landing, Single Player (Depth-10+ Web Worker AI), Link-based Online Multiplayer,
+ * Interactive 6-Stage Tutorial, 3D Chapayev Penalty Shootout, EN/RU Localization, VFX, & Help Codex.
+ */
+
+import './styles/index.css';
+import {
+  ALL_TYPES,
+  POKEMON_TYPES,
+  applyFiftyFifty,
+  canContestLastMove,
+  canOfferPenaltySettlement,
+  commitMove,
+  computeMudGrid,
+  createInitialState,
+  formatMoveShort,
+  getLegalDeployMovesForCard,
+  getLegalMovesForSquare,
+  getMoveKey,
+  getPikachuAffectedSquares,
+  oppositeColor,
+  resolveContestResult,
+} from './engine/gameEngine.js';
+import { renderLifelineIcon, renderPieceSvg } from './assets/piecesSvg.js';
+import { getSavedLanguage, makeTranslator, saveLanguage } from './i18n/translations.js';
+import { Penalty3D } from './penalty/penalty3d.js';
+import { TUTORIAL_TOTAL_STAGES, buildTutorialStage } from './tutorial/tutorialController.js';
+import {
+  isMuted,
+  playCapture,
+  playDeploy,
+  playElectric,
+  playFire,
+  playFreeze,
+  playGavel,
+  playLifeline,
+  playMove,
+  playPush,
+  setMuted,
+} from './audio/sfx.js';
+
+const POKEMON_CARD_ART = {
+  jigglypuff: '/assets/card_jigglypuff.jpg',
+  graveler: '/assets/card_graveler.jpg',
+  grimer: '/assets/card_grimer.jpg',
+  pikachu: '/assets/card_pikachu.jpg',
+  charmander: '/assets/card_charmander.jpg',
+};
+
+// Movement diagrams for the Help Encyclopedia (5x5 centered on [2,2])
+const DIAGRAMS = {
+  charmander: [
+    ['', 'H', '', 'H', ''],
+    ['H', '', 'W', '', 'H'],
+    ['', 'W', 'C', 'W', ''],
+    ['H', '', 'W', '', 'H'],
+    ['', 'H', '', 'H', ''],
+  ],
+  pikachu: [
+    ['W', '', 'W', '', 'W'],
+    ['', 'H', 'H', 'H', ''],
+    ['W', 'H', 'C', 'H', 'W'],
+    ['', 'H', 'H', 'H', ''],
+    ['W', '', 'W', '', 'W'],
+  ],
+  grimer: [
+    ['', '', '', '', ''],
+    ['', 'M', 'M', 'M', ''],
+    ['', 'M', 'C', 'M', ''],
+    ['', 'M', 'M', 'M', ''],
+    ['', '', '', '', ''],
+  ],
+  graveler: [
+    ['', '', '', '', ''],
+    ['', 'P', 'P', 'P', ''],
+    ['', 'P', 'C', 'P', ''],
+    ['', 'P', 'P', 'P', ''],
+    ['', '', '', '', ''],
+  ],
+  jigglypuff: [
+    ['W', '', 'W', '', 'W'],
+    ['', 'W', 'W', 'W', ''],
+    ['W', 'W', 'C', 'W', 'W'],
+    ['', 'W', 'W', 'W', ''],
+    ['W', '', 'W', '', 'W'],
+  ],
+};
+
+// App State
+const app = {
+  lang: getSavedLanguage(),
+  t: null,
+  muted: isMuted(),
+  screen: 'menu', // 'menu' | 'game'
+  mode: null, // 'solo' | 'multiplayer' | 'tutorial'
+  difficulty: 'standard', // 'standard' | 'master'
+  localColor: 'w',
+  state: createInitialState(),
+  selectedSquare: null, // { r, c }
+  selectedCard: null, // pokemonType
+  pushPhase: null, // { from, target, destMoves }
+  legalMovesForSelection: [],
+  aiThinking: false,
+  aiWorker: null,
+  aiRequestId: 0,
+  aiSuggestion: null, // { move, depth, score, label }
+  aiProgress: null, // { depth }
+  lifelineModal: null, // 'callFriend' | 'fiftyFifty' | 'contest' | null
+  helpModalOpen: false,
+  helpTab: 'overview',
+  toasts: [],
+  floatingDamages: [], // { id, r, c, text }
+  vfxBeam: null, // { type: 'electric'|'fire'|'push', from, target, splash? }
+  statusNotice: null, // { text, tone }
+
+  // Tutorial
+  tutorialStage: 0,
+  tutorialSpec: null,
+  tutorialCompleted: false,
+
+  // Multiplayer WebSocket
+  ws: null,
+  roomCode: null,
+  playerToken: null,
+  presence: { w: false, b: false, wJoined: false, bJoined: false },
+  signedSnapshot: null,
+  penaltyOffer: null,
+  linkCopied: false,
+
+  // 3D Chapayev Penalty state
+  penaltyOpen: false,
+  penaltySession: null,
+  penaltyController: null,
+  penaltyMessage: '',
+};
+app.t = makeTranslator(app.lang);
+
+function getAIWorker() {
+  if (!app.aiWorker) {
+    app.aiWorker = new Worker(new URL('./engine/aiWorker.js', import.meta.url), { type: 'module' });
+    app.aiWorker.onmessage = handleWorkerMessage;
+  }
+  return app.aiWorker;
+}
+
+function handleWorkerMessage(e) {
+  const data = e.data;
+  if (!data || data.requestId !== app.aiRequestId) return;
+
+  if (data.type === 'progress') {
+    if (app.activeWorkerPurpose === 'callFriend') {
+      app.aiProgress = { depth: data.depth };
+      render();
+    }
+    return;
+  }
+
+  if (data.type === 'done') {
+    if (app.activeWorkerPurpose === 'callFriend') {
+      app.aiThinking = false;
+      app.aiProgress = null;
+      if (data.move) {
+        app.aiSuggestion = {
+          move: data.move,
+          depth: Math.max(10, data.depth || 10),
+          score: data.score,
+          label: formatMoveShort(app.state, data.move),
+        };
+        playLifeline();
+      }
+      render();
+      return;
+    }
+
+    if (app.activeWorkerPurpose === 'aiMove') {
+      app.aiThinking = false;
+      app.aiProgress = null;
+      if (data.move && app.mode === 'solo' && app.state.turn !== app.localColor && !app.penaltyOpen) {
+        executeLocalMove(data.move, true);
+      } else {
+        render();
+      }
+    }
+  }
+}
+
+function showToast(text, ms = 2800) {
+  const id = Date.now() + Math.random();
+  app.toasts.push({ id, text });
+  renderToasts();
+  setTimeout(() => {
+    app.toasts = app.toasts.filter((t) => t.id !== id);
+    renderToasts();
+  }, ms);
+}
+
+function triggerMoveVfx(move, events) {
+  if (events?.kind === 'pikachu_attack') {
+    playElectric();
+    app.vfxBeam = {
+      type: 'electric',
+      from: move.from,
+      target: move.target,
+      splash: events.damaged || [],
+    };
+    (events.damaged || []).forEach((d) => spawnFloatingDamage(d.r, d.c, d.killed ? 'KO!' : '-1 HP'));
+  } else if (events?.kind === 'charmander_attack') {
+    playFire();
+    app.vfxBeam = {
+      type: 'fire',
+      from: move.from,
+      target: move.target,
+    };
+    (events.damaged || []).forEach((d) => spawnFloatingDamage(d.r, d.c, d.killed ? 'KO!' : '-1 HP'));
+  } else if (events?.kind === 'graveler_push') {
+    playPush();
+  } else if (events?.kind === 'deploy') {
+    playDeploy();
+  } else if (events?.captured?.length > 0) {
+    playCapture();
+  } else {
+    playMove();
+  }
+
+  if (app.vfxBeam) {
+    setTimeout(() => {
+      app.vfxBeam = null;
+      render();
+    }, 680);
+  }
+}
+
+function spawnFloatingDamage(r, c, text) {
+  const id = Date.now() + Math.random();
+  app.floatingDamages.push({ id, r, c, text });
+  setTimeout(() => {
+    app.floatingDamages = app.floatingDamages.filter((f) => f.id !== id);
+    render();
+  }, 1150);
+}
+
+/* ---------- Game Lifecycle ---------- */
+function startSoloGame() {
+  disconnectWs();
+  app.mode = 'solo';
+  app.screen = 'game';
+  app.localColor = 'w';
+  app.state = createInitialState();
+  app.selectedSquare = null;
+  app.selectedCard = null;
+  app.pushPhase = null;
+  app.legalMovesForSelection = [];
+  app.aiSuggestion = null;
+  app.statusNotice = null;
+  app.tutorialSpec = null;
+  app.penaltyOffer = null;
+  render();
+}
+
+function startTutorial(stageIdx = 0) {
+  disconnectWs();
+  app.mode = 'tutorial';
+  app.screen = 'game';
+  app.localColor = 'w';
+  app.tutorialStage = stageIdx;
+  app.tutorialCompleted = false;
+  app.tutorialSpec = buildTutorialStage(stageIdx);
+  app.state = app.tutorialSpec.state;
+  app.selectedSquare = null;
+  app.selectedCard = null;
+  app.pushPhase = null;
+  app.legalMovesForSelection = [];
+  app.aiSuggestion = null;
+  app.statusNotice = null;
+  if (app.tutorialSpec.launchPenalty) {
+    openLocalPenalty('practice', 'w', true);
+  }
+  render();
+}
+
+function executeLocalMove(move, isAI = false) {
+  const res = commitMove(app.state, move);
+  if (!res.ok) {
+    showToast(app.t('errorIllegal'));
+    return;
+  }
+
+  app.state = res.state;
+  app.selectedSquare = null;
+  app.selectedCard = null;
+  app.pushPhase = null;
+  app.legalMovesForSelection = [];
+  if (!isAI) app.aiSuggestion = null;
+  app.statusNotice = null;
+
+  triggerMoveVfx(res.move, res.events);
+  render();
+
+  if (app.mode === 'tutorial') {
+    if (app.tutorialSpec && app.tutorialSpec.expectedCheck(res.move)) {
+      setTimeout(() => advanceTutorial(), 950);
+    }
+    return;
+  }
+
+  if (app.mode === 'solo' && app.state.turn !== app.localColor && (app.state.status === 'active' || app.state.status === 'check')) {
+    scheduleAIMove();
+  }
+}
+
+function scheduleAIMove() {
+  if (app.mode !== 'solo' || app.penaltyOpen) return;
+  app.aiThinking = true;
+  app.activeWorkerPurpose = 'aiMove';
+  const reqId = ++app.aiRequestId;
+  render();
+
+  const worker = getAIWorker();
+  const isMaster = app.difficulty === 'master';
+  worker.postMessage({
+    requestId: reqId,
+    state: app.state,
+    options: {
+      minDepth: isMaster ? 5 : 3,
+      maxDepth: isMaster ? 7 : 4,
+      maxTimeMs: isMaster ? 2600 : 1200,
+      randomness: isMaster ? 0 : 35,
+    },
+  });
+}
+
+function advanceTutorial() {
+  if (app.tutorialStage + 1 < TUTORIAL_TOTAL_STAGES) {
+    startTutorial(app.tutorialStage + 1);
+  } else {
+    app.tutorialCompleted = true;
+    showToast(app.t('tutorialDone'), 3600);
+    render();
+  }
+}
+
+/* ---------- Multiplayer WebSocket ---------- */
+function disconnectWs() {
+  if (app.ws) {
+    try { app.ws.close(); } catch {}
+    app.ws = null;
+  }
+  app.roomCode = null;
+  app.playerToken = null;
+  app.signedSnapshot = null;
+  app.penaltyOffer = null;
+}
+
+function connectWs(onOpen) {
+  if (app.ws && app.ws.readyState === WebSocket.OPEN) {
+    onOpen();
+    return;
+  }
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  app.ws = ws;
+  ws.onopen = onOpen;
+  ws.onmessage = (ev) => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    handleWsMessage(msg);
+  };
+  ws.onclose = () => {
+    // Silent auto-reconnect hint for active multiplayer game
+  };
+}
+
+function createOnlineRoom() {
+  connectWs(() => {
+    app.mode = 'multiplayer';
+    app.ws.send(JSON.stringify({ type: 'create_room' }));
+  });
+}
+
+function joinOnlineRoom(rawCode) {
+  const code = String(rawCode || '').trim().toUpperCase();
+  if (!code) return;
+  let savedToken = null;
+  let savedSnap = null;
+  try {
+    savedToken = localStorage.getItem(`pokechess_tok_${code}`);
+    const s = localStorage.getItem(`pokechess_snap_${code}`);
+    if (s) savedSnap = JSON.parse(s);
+  } catch {}
+  connectWs(() => {
+    app.mode = 'multiplayer';
+    app.ws.send(JSON.stringify({
+      type: 'join_room',
+      roomCode: code,
+      playerToken: savedToken,
+      snapshot: savedSnap,
+    }));
+  });
+}
+
+function handleWsMessage(msg) {
+  if (msg.type === 'room_joined') {
+    app.roomCode = msg.roomCode;
+    app.localColor = msg.color;
+    app.playerToken = msg.playerToken;
+    app.screen = 'game';
+    try {
+      localStorage.setItem(`pokechess_tok_${msg.roomCode}`, msg.playerToken);
+      const url = new URL(location.href);
+      url.searchParams.set('room', msg.roomCode);
+      history.replaceState({}, '', url);
+    } catch {}
+    render();
+    return;
+  }
+
+  if (msg.type === 'room_state') {
+    app.state = msg.state;
+    app.presence = msg.presence || app.presence;
+    app.penaltyOffer = msg.penaltyOffer;
+    app.signedSnapshot = msg.snapshot;
+    try {
+      if (msg.roomCode && msg.snapshot) {
+        localStorage.setItem(`pokechess_snap_${msg.roomCode}`, JSON.stringify(msg.snapshot));
+      }
+    } catch {}
+    if (msg.penalty && msg.penalty.active) {
+      syncRemotePenalty(msg.penalty);
+    } else if (app.penaltyOpen && app.penaltySession?.mode === 'multiplayer' && !msg.penalty) {
+      closePenaltyModal();
+    }
+    render();
+    return;
+  }
+
+  if (msg.type === 'move_applied') {
+    triggerMoveVfx(msg.move, msg.events);
+    app.selectedSquare = null;
+    app.selectedCard = null;
+    app.pushPhase = null;
+    app.legalMovesForSelection = [];
+    app.aiSuggestion = null;
+    render();
+    return;
+  }
+
+  if (msg.type === 'lifeline_event') {
+    if (msg.lifeline === 'fiftyFifty') {
+      playFreeze();
+      showToast(app.t('fiftyFiftyDone', { count: msg.frozenSquares?.length || 0 }), 3500);
+    } else if (msg.lifeline === 'contest') {
+      playGavel();
+    }
+    return;
+  }
+
+  if (msg.type === 'contest_resolved') {
+    showToast(app.t(msg.challengerWon ? 'contestWon' : 'contestLost'), 3800);
+    if (msg.challengerWon) {
+      app.statusNotice = { text: app.t('bannedMoveNotice'), tone: 'normal' };
+    }
+    render();
+    return;
+  }
+
+  if (msg.type === 'penalty_shot_replay') {
+    if (msg.shooter !== app.localColor && app.penaltyController) {
+      app.penaltyController.firePawn(msg.pawnIndex, msg.vx, msg.vz, { isRemote: true });
+    }
+    return;
+  }
+
+  if (msg.type === 'penalty_shot_scored') {
+    app.penaltyMessage = msg.scored ? app.t('penalty.hitKing') : app.t('penalty.missKing');
+    if (msg.penalty) {
+      syncRemotePenalty(msg.penalty);
+    }
+    renderPenaltyHud();
+    return;
+  }
+
+  if (msg.type === 'error') {
+    const map = {
+      ROOM_NOT_FOUND: 'errorRoomNotFound',
+      ROOM_FULL: 'errorRoomFull',
+      ILLEGAL_MOVE: 'errorIllegal',
+      NOT_YOUR_TURN: 'errorNotTurn',
+    };
+    showToast(app.t(map[msg.code] || 'errorIllegal'));
+  }
+}
+
+/* ---------- Lifelines ---------- */
+function openLifelineModal(kind) {
+  app.lifelineModal = kind;
+  render();
+}
+
+function activateLifeline(kind) {
+  app.lifelineModal = null;
+  const color = app.localColor;
+  if (app.state.lifelines[color][kind]) return;
+
+  if (kind === 'callFriend') {
+    if (app.state.turn !== color || app.aiThinking) return;
+    if (app.mode === 'multiplayer') {
+      app.ws?.send(JSON.stringify({ type: 'use_lifeline', lifeline: 'callFriend' }));
+    } else {
+      app.state.lifelines[color].callFriend = true;
+    }
+    app.aiThinking = true;
+    app.aiProgress = { depth: 1 };
+    app.activeWorkerPurpose = 'callFriend';
+    const reqId = ++app.aiRequestId;
+    render();
+    getAIWorker().postMessage({
+      requestId: reqId,
+      state: app.state,
+      options: { minDepth: 10, maxDepth: 11, maxTimeMs: 4200 },
+    });
+    return;
+  }
+
+  if (kind === 'fiftyFifty') {
+    if (app.mode === 'multiplayer') {
+      app.ws?.send(JSON.stringify({ type: 'use_lifeline', lifeline: 'fiftyFifty' }));
+      return;
+    }
+    const res = applyFiftyFifty(app.state, color);
+    if (res.ok) {
+      app.state = res.state;
+      playFreeze();
+      showToast(app.t('fiftyFiftyDone', { count: res.frozenSquares.length }), 3500);
+      app.statusNotice = { text: app.t('fiftyFiftyDone', { count: res.frozenSquares.length }), tone: 'ice' };
+      render();
+      if (app.mode === 'tutorial' && app.tutorialStage === 4) {
+        setTimeout(() => advanceTutorial(), 1100);
+      }
+    }
+    return;
+  }
+
+  if (kind === 'contest') {
+    if (!canContestLastMove(app.state, color)) {
+      showToast(app.t('errorIllegal'));
+      return;
+    }
+    playGavel();
+    if (app.mode === 'multiplayer') {
+      app.ws?.send(JSON.stringify({ type: 'use_lifeline', lifeline: 'contest' }));
+      return;
+    }
+    openLocalPenalty('contest', color, false);
+  }
+}
+
+/* ---------- 3D Chapayev Penalty Management ---------- */
+function randomKingX() {
+  return Math.round(((Math.random() * 2 - 1) * 3.0) * 100) / 100;
+}
+
+function openLocalPenalty(reason, initiatedBy, isPractice = false) {
+  app.penaltyOpen = true;
+  app.penaltyMessage = app.t('penalty.dragHint');
+  app.penaltySession = {
+    mode: isPractice ? 'practice' : 'solo',
+    reason,
+    initiatedBy,
+    firstShooter: initiatedBy,
+    currentShooter: initiatedBy,
+    turnStage: 'first',
+    round: 1,
+    shotsRemaining: { w: 5, b: 5 },
+    scores: { w: 0, b: 0 },
+    kingX: randomKingX(),
+    winner: null,
+    overtime: false,
+    batchKey: `${initiatedBy}_first_1`,
+  };
+  render();
+  mountPenalty3D();
+}
+
+function syncRemotePenalty(pen) {
+  const wasOpen = app.penaltyOpen;
+  const prevBatch = app.penaltySession?.batchKey;
+  const batchKey = `${pen.currentShooter}_${pen.turnStage}_${pen.round}`;
+  app.penaltyOpen = true;
+  app.penaltySession = {
+    mode: 'multiplayer',
+    ...pen,
+    batchKey,
+  };
+  if (!wasOpen) {
+    render();
+    mountPenalty3D();
+  } else if (prevBatch !== batchKey && app.penaltyController) {
+    const count = pen.overtime ? 1 : 5;
+    app.penaltyController.setupBatch({
+      shooterColor: pen.currentShooter,
+      pawnCount: count,
+      kingX: pen.kingX,
+      interactive: pen.currentShooter === app.localColor,
+    });
+    renderPenaltyHud();
+  } else if (app.penaltyController) {
+    app.penaltyController.respawnKing(pen.kingX);
+    app.penaltyController.setInteractive(pen.currentShooter === app.localColor && pen.phase === 'shoot');
+    renderPenaltyHud();
+  }
+}
+
+function mountPenalty3D() {
+  const container = document.getElementById('penalty-viewport');
+  if (!container) return;
+  if (app.penaltyController) {
+    app.penaltyController.dispose();
+    app.penaltyController = null;
+  }
+  const s = app.penaltySession;
+  const isMyShot = s.mode === 'practice' || s.currentShooter === app.localColor;
+  app.penaltyController = new Penalty3D(container, {
+    onShotLaunch: (payload) => {
+      if (s.mode === 'multiplayer') {
+        app.ws?.send(JSON.stringify({ type: 'penalty_shot_launch', ...payload }));
+      }
+    },
+    onShotResult: ({ scored }) => {
+      if (s.mode === 'multiplayer') {
+        app.ws?.send(JSON.stringify({ type: 'penalty_shot_result', scored }));
+      } else {
+        advanceLocalPenalty(scored);
+      }
+    },
+  });
+  app.penaltyController.setupBatch({
+    shooterColor: s.currentShooter,
+    pawnCount: s.overtime ? 1 : 5,
+    kingX: s.kingX,
+    interactive: isMyShot,
+  });
+  renderPenaltyHud();
+}
+
+function advanceLocalPenalty(scored) {
+  const s = app.penaltySession;
+  if (!s) return;
+  const shooter = s.currentShooter;
+  const opp = oppositeColor(shooter);
+  if (scored) {
+    s.scores[shooter] += 1;
+    s.kingX = randomKingX();
+    app.penaltyMessage = app.t('penalty.hitKing');
+    if (app.penaltyController) app.penaltyController.respawnKing(s.kingX);
+  } else {
+    app.penaltyMessage = app.t('penalty.missKing');
+  }
+  s.shotsRemaining[shooter] = Math.max(0, s.shotsRemaining[shooter] - 1);
+
+  // Practice mode single-player loop
+  if (s.mode === 'practice') {
+    if (s.shotsRemaining[shooter] === 0) {
+      s.winner = shooter;
+      renderPenaltyHud();
+    } else {
+      app.penaltyController?.setInteractive(true);
+      renderPenaltyHud();
+    }
+    return;
+  }
+
+  if (s.shotsRemaining[shooter] > 0) {
+    renderPenaltyHud();
+    if (shooter === app.localColor) {
+      app.penaltyController?.setInteractive(true);
+    } else {
+      app.penaltyController?.scheduleAIShot();
+    }
+    return;
+  }
+
+  // Batch finished — transition stage
+  const nextStage = () => {
+    if (s.turnStage === 'first') {
+      s.turnStage = 'second';
+      s.currentShooter = opp;
+    } else if (s.turnStage === 'second') {
+      if (s.scores.w !== s.scores.b) {
+        s.winner = s.scores.w > s.scores.b ? 'w' : 'b';
+        return true;
+      }
+      s.overtime = true;
+      s.round += 1;
+      s.turnStage = 'ot_first';
+      s.currentShooter = s.firstShooter;
+      s.shotsRemaining = { w: 1, b: 1 };
+      showToast(app.t('penalty.suddenDeathToast'), 3200);
+    } else if (s.turnStage === 'ot_first') {
+      s.turnStage = 'ot_second';
+      s.currentShooter = opp;
+    } else if (s.turnStage === 'ot_second') {
+      if (s.scores.w !== s.scores.b) {
+        s.winner = s.scores.w > s.scores.b ? 'w' : 'b';
+        return true;
+      }
+      s.round += 1;
+      s.turnStage = 'ot_first';
+      s.currentShooter = s.firstShooter;
+      s.shotsRemaining = { w: 1, b: 1 };
+      showToast(app.t('penalty.suddenDeathToast'), 3200);
+    }
+    return false;
+  };
+
+  const done = nextStage();
+  if (done) {
+    renderPenaltyHud();
+    return;
+  }
+
+  setTimeout(() => {
+    if (!app.penaltyController || !app.penaltySession) return;
+    s.kingX = randomKingX();
+    const isMy = s.currentShooter === app.localColor;
+    app.penaltyController.setupBatch({
+      shooterColor: s.currentShooter,
+      pawnCount: s.overtime ? 1 : 5,
+      kingX: s.kingX,
+      interactive: isMy,
+    });
+    app.penaltyMessage = isMy ? app.t('penalty.dragHint') : app.t('penalty.aiAiming');
+    renderPenaltyHud();
+    if (!isMy) {
+      app.penaltyController.scheduleAIShot();
+    }
+  }, 900);
+}
+
+function finishLocalPenalty() {
+  const s = app.penaltySession;
+  closePenaltyModal();
+  if (!s || s.mode === 'practice') return;
+
+  if (s.reason === 'contest') {
+    const won = s.winner === s.initiatedBy;
+    app.state = resolveContestResult(app.state, s.initiatedBy, won);
+    showToast(app.t(won ? 'contestWon' : 'contestLost'), 3600);
+    if (won) {
+      app.statusNotice = { text: app.t('bannedMoveNotice'), tone: 'normal' };
+      if (app.state.turn !== app.localColor && app.mode === 'solo') {
+        scheduleAIMove();
+      }
+    }
+  } else if (s.reason === 'settlement') {
+    app.state.status = 'penalty_win';
+    app.state.winner = s.winner;
+    app.state.winReason = 'penalty';
+  }
+  render();
+}
+
+function closePenaltyModal() {
+  if (app.penaltyController) {
+    app.penaltyController.dispose();
+    app.penaltyController = null;
+  }
+  app.penaltyOpen = false;
+  app.penaltySession = null;
+  render();
+}
+
+/* ---------- Board Interaction ---------- */
+function handleCardClick(pokemonType) {
+  if (app.state.turn !== app.localColor || app.aiThinking || app.penaltyOpen) return;
+  if (app.state.status !== 'active' && app.state.status !== 'check') return;
+
+  if (app.selectedCard === pokemonType) {
+    app.selectedCard = null;
+    app.legalMovesForSelection = [];
+  } else {
+    app.selectedSquare = null;
+    app.pushPhase = null;
+    app.selectedCard = pokemonType;
+    app.legalMovesForSelection = getLegalDeployMovesForCard(app.state, pokemonType);
+  }
+  render();
+}
+
+function handleSquareClick(r, c) {
+  if (app.state.turn !== app.localColor || app.aiThinking || app.penaltyOpen) return;
+  if (app.state.status !== 'active' && app.state.status !== 'check') return;
+
+  // 1) Deploying a Pokémon card
+  if (app.selectedCard) {
+    const deployMove = app.legalMovesForSelection.find((m) => m.to.r === r && m.to.c === c);
+    if (deployMove) {
+      sendOrApplyMove(deployMove);
+      return;
+    }
+  }
+
+  // 2) Graveler Push phase 2: pick empty destination for pushed piece
+  if (app.pushPhase) {
+    const destMove = app.pushPhase.destMoves.find((m) => m.to.r === r && m.to.c === c);
+    if (destMove) {
+      sendOrApplyMove(destMove);
+      return;
+    }
+    app.pushPhase = null;
+    app.selectedSquare = null;
+    app.legalMovesForSelection = [];
+    render();
+    return;
+  }
+
+  // 3) Check if clicked square executes a move from current selected piece
+  if (app.selectedSquare) {
+    const matching = app.legalMovesForSelection.filter((m) => {
+      if (m.kind === 'graveler_push') return m.target.r === r && m.target.c === c;
+      if (m.kind === 'pikachu_attack' || m.kind === 'charmander_attack') return m.target.r === r && m.target.c === c;
+      return m.to && m.to.r === r && m.to.c === c;
+    });
+
+    if (matching.length > 0) {
+      if (matching[0].kind === 'graveler_push') {
+        app.pushPhase = {
+          from: app.selectedSquare,
+          target: { r, c },
+          destMoves: matching,
+        };
+        render();
+        return;
+      }
+      // Prefer Queen promotion automatically for smooth mobile UX
+      const promoQ = matching.find((m) => m.promotion === 'q');
+      sendOrApplyMove(promoQ || matching[0]);
+      return;
+    }
+  }
+
+  // 4) Select own piece
+  const piece = app.state.board[r][c];
+  if (piece && piece.color === app.localColor) {
+    if (piece.frozenTurns > 0) {
+      showToast(app.t('frozenBadge'));
+      return;
+    }
+    app.selectedCard = null;
+    app.pushPhase = null;
+    app.selectedSquare = { r, c };
+    app.legalMovesForSelection = getLegalMovesForSquare(app.state, r, c);
+    render();
+  } else {
+    app.selectedSquare = null;
+    app.selectedCard = null;
+    app.pushPhase = null;
+    app.legalMovesForSelection = [];
+    render();
+  }
+}
+
+function sendOrApplyMove(move) {
+  if (app.mode === 'multiplayer') {
+    app.ws?.send(JSON.stringify({ type: 'make_move', move }));
+    app.selectedSquare = null;
+    app.selectedCard = null;
+    app.pushPhase = null;
+    app.legalMovesForSelection = [];
+    render();
+  } else {
+    executeLocalMove(move, false);
+  }
+}
+
+/* ---------- Rendering ---------- */
+function render() {
+  const root = document.getElementById('app');
+  if (!root) return;
+
+  root.innerHTML = `
+    ${renderTopbar()}
+    ${app.screen === 'menu' ? renderLanding() : renderGameWorkspace()}
+    ${app.lifelineModal ? renderLifelineModal() : ''}
+    ${app.helpModalOpen ? renderHelpModal() : ''}
+    ${app.penaltyOpen ? renderPenaltyModal() : ''}
+    <div id="toast-root" class="toast-container"></div>
+  `;
+
+  bindDomEvents();
+  renderToasts();
+  if (app.penaltyOpen && app.penaltySession) {
+    renderPenaltyHud();
+  }
+}
+
+function renderToasts() {
+  const el = document.getElementById('toast-root');
+  if (!el) return;
+  el.innerHTML = app.toasts.map((t) => `<div class="toast">${escapeHtml(t.text)}</div>`).join('');
+}
+
+function renderTopbar() {
+  return `
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="brand-mark" aria-hidden="true">♛</div>
+        <div class="brand-title">${escapeHtml(app.t('appTitle'))}</div>
+      </div>
+      <div class="topbar-actions">
+        ${app.screen === 'game' ? `<button id="btn-menu" class="pill-btn">← ${escapeHtml(app.t('backToMenu'))}</button>` : ''}
+        <button id="btn-help" class="pill-btn">❓ ${escapeHtml(app.t('helpBtn'))}</button>
+        <button id="btn-mute" class="pill-btn">${app.muted ? '🔇' : '🔊'} ${escapeHtml(app.t(app.muted ? 'soundOff' : 'soundOn'))}</button>
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button class="lang-opt ${app.lang === 'en' ? 'active' : ''}" data-lang="en">EN</button>
+          <button class="lang-opt ${app.lang === 'ru' ? 'active' : ''}" data-lang="ru">RU</button>
+        </div>
+      </div>
+    </header>
+  `;
+}
+
+function renderLanding() {
+  return `
+    <main class="landing">
+      <section class="hero">
+        <h1>${escapeHtml(app.t('appTitle'))}</h1>
+        <p>${escapeHtml(app.t('appSubtitle'))}</p>
+        <span class="hero-badge">♾ ${escapeHtml(app.t('heroBadge'))}</span>
+      </section>
+
+      <div class="card-fan">
+        ${POKEMON_TYPES.map((pt) => `
+          <button class="fan-card" data-open-help-pokemon="${pt}">
+            <img src="${POKEMON_CARD_ART[pt]}" alt="${escapeHtml(app.t(`pieces.${pt}.name`))}" />
+            <div class="fan-card-label">
+              <div class="fan-card-name">${escapeHtml(app.t(`pieces.${pt}.name`))}</div>
+              <div class="fan-card-role">${escapeHtml(app.t(`pieces.${pt}.role`))}</div>
+            </div>
+          </button>
+        `).join('')}
+      </div>
+
+      <section class="mode-grid">
+        <article class="mode-card">
+          <div class="mode-icon">🤖</div>
+          <h2>${escapeHtml(app.t('singlePlayer'))}</h2>
+          <p>${escapeHtml(app.t('singlePlayerDesc'))}</p>
+          <div class="diff-row">
+            <button class="diff-chip ${app.difficulty === 'standard' ? 'active' : ''}" data-diff="standard">${escapeHtml(app.t('diffStandard'))}</button>
+            <button class="diff-chip ${app.difficulty === 'master' ? 'active' : ''}" data-diff="master">${escapeHtml(app.t('diffMaster'))}</button>
+          </div>
+          <button id="btn-start-solo" class="primary-btn">${escapeHtml(app.t('singlePlayer'))}</button>
+        </article>
+
+        <article class="mode-card">
+          <div class="mode-icon">🔗</div>
+          <h2>${escapeHtml(app.t('multiplayer'))}</h2>
+          <p>${escapeHtml(app.t('multiplayerDesc'))}</p>
+          <button id="btn-create-room" class="primary-btn">${escapeHtml(app.t('createRoomBtn'))}</button>
+          <div class="join-row">
+            <input id="input-room-code" class="join-input" maxlength="8" placeholder="${escapeHtml(app.t('joinRoomPlaceholder'))}" />
+            <button id="btn-join-room" class="secondary-btn">${escapeHtml(app.t('joinRoomBtn'))}</button>
+          </div>
+        </article>
+
+        <article class="mode-card">
+          <div class="mode-icon">🎓</div>
+          <h2>${escapeHtml(app.t('tutorial'))}</h2>
+          <p>${escapeHtml(app.t('tutorialDesc'))}</p>
+          <button id="btn-start-tutorial" class="secondary-btn">${escapeHtml(app.t('tutorial'))}</button>
+        </article>
+
+        <article class="mode-card">
+          <div class="mode-icon">🎯</div>
+          <h2>${escapeHtml(app.t('practicePenalty'))}</h2>
+          <p>${escapeHtml(app.t('practicePenaltyDesc'))}</p>
+          <button id="btn-practice-penalty" class="secondary-btn">${escapeHtml(app.t('practicePenalty'))}</button>
+        </article>
+      </section>
+    </main>
+  `;
+}
+
+function renderGameWorkspace() {
+  const s = app.state;
+  const oppColor = oppositeColor(app.localColor);
+  const flipped = app.localColor === 'b';
+  const myTurn = s.turn === app.localColor && (s.status === 'active' || s.status === 'check');
+  const oppTurn = s.turn === oppColor && (s.status === 'active' || s.status === 'check');
+  const showSettlement = app.mode !== 'tutorial' && canOfferPenaltySettlement(s);
+  const canContest = app.mode !== 'tutorial' && canContestLastMove(s, app.localColor);
+  const isGameOver = ['checkmate', 'stalemate', 'penalty_win', 'resigned'].includes(s.status);
+
+  return `
+    <main class="game-shell">
+      <section class="board-column">
+        ${app.mode === 'tutorial' ? renderTutorialBanner() : ''}
+
+        ${app.mode === 'multiplayer' && app.roomCode ? `
+          <div class="room-bar">
+            <div>
+              ${escapeHtml(app.t('roomLabel'))}: <span class="room-code-tag">${app.roomCode}</span>
+              ${!app.presence.bJoined ? `<span style="margin-left:8px;color:#93c5fd;">${escapeHtml(app.t('waitingFriend'))}</span>` : ''}
+            </div>
+            <button id="btn-copy-link" class="pill-btn">${app.linkCopied ? '✅ ' + escapeHtml(app.t('linkCopied')) : '📋 ' + escapeHtml(app.t('copyLink'))}</button>
+          </div>
+        ` : ''}
+
+        <div class="player-strip ${oppTurn ? 'active-turn' : ''}">
+          <div class="player-identity">
+            <span class="color-dot ${oppColor}"></span>
+            <span>${escapeHtml(app.mode === 'solo' ? app.t('aiLabel') : app.t('opponent'))} (${escapeHtml(app.t(oppColor === 'w' ? 'white' : 'black'))})</span>
+            <div class="opp-cards-mini">
+              ${s.hands[oppColor].map((c) => `<span class="opp-card-pip" title="${escapeHtml(app.t(`pieces.${c}.name`))}"><img src="${POKEMON_CARD_ART[c]}" alt="" /></span>`).join('')}
+            </div>
+          </div>
+          <span class="turn-badge ${oppTurn ? 'live' : ''}">
+            ${app.aiThinking && oppTurn ? escapeHtml(app.t('aiThinking')) : oppTurn ? escapeHtml(app.t('oppTurn')) : ''}
+          </span>
+        </div>
+
+        ${renderContextualBanner()}
+
+        <div class="board-frame">
+          <div class="board-wrapper">
+            ${renderBoardGrid(flipped)}
+            ${renderBoardVfxSvg(flipped)}
+            ${renderFloatingDamages(flipped)}
+          </div>
+        </div>
+
+        <div class="player-strip ${myTurn ? 'active-turn' : ''}">
+          <div class="player-identity">
+            <span class="color-dot ${app.localColor}"></span>
+            <span>${escapeHtml(app.t('you'))} (${escapeHtml(app.t(app.localColor === 'w' ? 'white' : 'black'))})</span>
+          </div>
+          <span class="turn-badge ${s.status === 'check' && myTurn ? 'check' : myTurn ? 'live' : ''}">
+            ${s.status === 'check' && myTurn ? escapeHtml(app.t('checkAlert')) : myTurn ? escapeHtml(app.t('yourTurn')) : ''}
+          </span>
+        </div>
+
+        ${app.penaltyOffer && app.penaltyOffer.from !== app.localColor ? `
+          <div class="status-banner ice">
+            <span>${escapeHtml(app.t('settleProposed', { side: app.t(app.penaltyOffer.from === 'w' ? 'white' : 'black') }))}</span>
+            <div style="display:flex;gap:8px;">
+              <button id="btn-accept-penalty" class="primary-btn" style="padding:6px 12px;font-size:0.8rem;">${escapeHtml(app.t('acceptBtn'))}</button>
+              <button id="btn-decline-penalty" class="secondary-btn" style="padding:6px 12px;font-size:0.8rem;">${escapeHtml(app.t('declineBtn'))}</button>
+            </div>
+          </div>
+        ` : app.penaltyOffer ? `
+          <div class="status-banner">${escapeHtml(app.t('waitingPenaltyResp'))}</div>
+        ` : ''}
+
+        ${isGameOver ? renderGameOverCard(canContest) : ''}
+      </section>
+
+      <aside class="control-rail">
+        <div class="panel">
+          <div class="panel-header">
+            <h3 class="panel-title">${escapeHtml(app.t('lifelinesTitle'))}</h3>
+          </div>
+          <div class="lifelines-grid">
+            ${['callFriend', 'fiftyFifty', 'contest'].map((k) => {
+              const spent = s.lifelines[app.localColor][k];
+              const pulse = app.mode === 'tutorial' && app.tutorialSpec?.highlightLifeline === k;
+              const disabled = spent || (k === 'contest' ? !canContest : !myTurn);
+              return `
+                <button class="lifeline-btn ${spent ? 'spent' : ''} ${pulse ? 'highlight-pulse' : ''}" data-lifeline="${k}" ${disabled && !spent ? '' : ''}>
+                  ${renderLifelineIcon(k)}
+                  <span class="lifeline-label">${escapeHtml(app.t(`lifelines.${k}.short`))}</span>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h3 class="panel-title">${escapeHtml(app.t('cardsTitle'))}</h3>
+            ${app.selectedCard ? `<button id="btn-cancel-sel" class="pill-btn" style="padding:3px 8px;font-size:0.72rem;">${escapeHtml(app.t('cancelSelection'))}</button>` : ''}
+          </div>
+          ${s.hands[app.localColor].length === 0
+            ? `<div style="font-size:0.82rem;color:var(--text-muted);">${escapeHtml(app.t('noCardsLeft'))}</div>`
+            : `<div class="hand-grid">
+                ${s.hands[app.localColor].map((pt) => {
+                  const pulse = app.mode === 'tutorial' && app.tutorialSpec?.highlightCard === pt;
+                  return `
+                    <div class="poke-card ${app.selectedCard === pt ? 'selected' : ''} ${pulse ? 'highlight-pulse' : ''}" data-card="${pt}">
+                      <img src="${POKEMON_CARD_ART[pt]}" alt="${escapeHtml(app.t(`pieces.${pt}.name`))}" />
+                      <span class="poke-card-name">${escapeHtml(app.t(`pieces.${pt}.name`))}</span>
+                      <button class="poke-card-info-btn" data-info="${pt}" title="Info">?</button>
+                    </div>
+                  `;
+                }).join('')}
+              </div>`
+          }
+        </div>
+
+        <div class="panel">
+          <div class="legend-strip">
+            <span>🟢 ${escapeHtml(app.t('moveToHint'))}</span>
+            <span>🔴 ${escapeHtml(app.t('attackHint'))}</span>
+            <span>🟫 ${escapeHtml(app.t('mudHint'))}</span>
+            <span>🪨 ${escapeHtml(app.t('pushHint'))}</span>
+            <span>✨ ${escapeHtml(app.t('aiAdviceHint'))}</span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h3 class="panel-title">${escapeHtml(app.t('moveLogTitle'))}</h3>
+          </div>
+          <div class="move-log">
+            ${s.history.length === 0
+              ? `<span style="color:var(--text-muted);">${escapeHtml(app.t('noMovesYet'))}</span>`
+              : s.history.map((h, i) => `<span class="move-chip ${h.turn}">${i + 1}. ${escapeHtml(h.notation)}</span>`).join('')
+            }
+          </div>
+        </div>
+
+        ${showSettlement && !isGameOver ? `
+          <button id="btn-settle-penalty" class="primary-btn">🎯 ${escapeHtml(app.t('settlePenaltyBtn'))}</button>
+        ` : ''}
+
+        <div class="rail-actions">
+          ${app.mode !== 'tutorial' && !isGameOver ? `<button id="btn-resign" class="secondary-btn">🏳 ${escapeHtml(app.t('resignBtn'))}</button>` : ''}
+          ${app.mode === 'solo' ? `<button id="btn-new-game" class="secondary-btn">↻ ${escapeHtml(app.t('newGameBtn'))}</button>` : ''}
+          ${app.mode === 'multiplayer' && isGameOver ? `<button id="btn-rematch" class="primary-btn">↻ ${escapeHtml(app.t('rematchBtn'))}</button>` : ''}
+        </div>
+      </aside>
+    </main>
+  `;
+}
+
+function renderTutorialBanner() {
+  const step = app.t('tutorialSteps')[app.tutorialStage] || app.t('tutorialSteps')[0];
+  return `
+    <div class="tutorial-banner">
+      <div class="tutorial-text">
+        <h3>${escapeHtml(step.title)}</h3>
+        <p>${escapeHtml(step.body)}</p>
+      </div>
+      <div class="tutorial-btns">
+        ${app.tutorialStage + 1 < TUTORIAL_TOTAL_STAGES
+          ? `<button id="btn-tut-next" class="primary-btn" style="padding:7px 12px;font-size:0.78rem;">${escapeHtml(app.t('tutorialNext'))}</button>`
+          : ''
+        }
+        <button id="btn-tut-exit" class="secondary-btn" style="padding:7px 10px;font-size:0.78rem;">${escapeHtml(app.t('tutorialSkip'))}</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderContextualBanner() {
+  if (app.aiThinking && app.aiProgress) {
+    return `<div class="status-banner">⏳ ${escapeHtml(app.t('callFriendWorking', { depth: app.aiProgress.depth }))}</div>`;
+  }
+  if (app.aiSuggestion) {
+    return `
+      <div class="status-banner">
+        <span>📞 ${escapeHtml(app.t('callFriendResult', { depth: app.aiSuggestion.depth, move: app.aiSuggestion.label }))}</span>
+        <button id="btn-apply-advice" class="primary-btn" style="padding:6px 12px;font-size:0.78rem;">${escapeHtml(app.t('callFriendApply'))}</button>
+      </div>
+    `;
+  }
+  if (app.selectedCard) {
+    return `
+      <div class="status-banner">
+        <span>${escapeHtml(app.t('deployPrompt', { name: app.t(`pieces.${app.selectedCard}.name`) }))}</span>
+        <button id="btn-cancel-sel-top" class="pill-btn">${escapeHtml(app.t('cancelSelection'))}</button>
+      </div>
+    `;
+  }
+  if (app.pushPhase) {
+    const tp = app.state.board[app.pushPhase.target.r]?.[app.pushPhase.target.c];
+    const tName = tp ? app.t(`pieces.${tp.type}.name`) : '';
+    return `
+      <div class="status-banner">
+        <span>🪨 ${escapeHtml(app.t('pushPrompt', { name: tName }))}</span>
+        <button id="btn-cancel-sel-top" class="pill-btn">${escapeHtml(app.t('cancelSelection'))}</button>
+      </div>
+    `;
+  }
+  if (app.statusNotice) {
+    return `<div class="status-banner ${app.statusNotice.tone || ''}">${escapeHtml(app.statusNotice.text)}</div>`;
+  }
+  return '';
+}
+
+function renderGameOverCard(canContest) {
+  const s = app.state;
+  const titleKey =
+    s.status === 'checkmate' ? 'checkmateTitle' :
+    s.status === 'stalemate' ? 'stalemateTitle' :
+    s.status === 'penalty_win' ? 'penaltyWinTitle' : 'resignTitle';
+  const resultText =
+    s.winner === 'draw' ? app.t('drawText') :
+    s.winner === app.localColor ? app.t('youWon') : app.t('youLost');
+
+  return `
+    <div class="status-banner ${s.winner === app.localColor ? '' : 'danger'}" style="flex-direction:column;align-items:flex-start;">
+      <div style="font-size:1.05rem;font-weight:800;">${escapeHtml(app.t(titleKey))} — ${escapeHtml(resultText)}</div>
+      ${canContest ? `
+        <div style="font-size:0.84rem;">${escapeHtml(app.t('contestCheckmateHint'))}</div>
+        <button id="btn-contest-mate" class="primary-btn">🔨 ${escapeHtml(app.t('lifelines.contest.name'))}</button>
+      ` : ''}
+      ${s.status === 'stalemate' ? `
+        <button id="btn-settle-penalty" class="primary-btn">🎯 ${escapeHtml(app.t('settlePenaltyBtn'))}</button>
+      ` : ''}
+    </div>
+  `;
+}
+
+function renderBoardGrid(flipped) {
+  const board = app.state.board;
+  const mud = computeMudGrid(board);
+  const last = app.state.lastMove;
+  const rows = flipped ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
+  const cols = flipped ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
+
+  const moveSet = new Map();
+  if (app.pushPhase) {
+    for (const m of app.pushPhase.destMoves) {
+      moveSet.set(`${m.to.r},${m.to.c}`, 'push_dest');
+    }
+  } else if (app.selectedCard) {
+    for (const m of app.legalMovesForSelection) {
+      moveSet.set(`${m.to.r},${m.to.c}`, 'deploy');
+    }
+  } else {
+    for (const m of app.legalMovesForSelection) {
+      if (m.kind === 'graveler_push') {
+        moveSet.set(`${m.target.r},${m.target.c}`, 'push_target');
+      } else if (m.kind === 'pikachu_attack') {
+        moveSet.set(`${m.target.r},${m.target.c}`, 'electric');
+      } else if (m.kind === 'charmander_attack') {
+        moveSet.set(`${m.target.r},${m.target.c}`, 'fire');
+      } else if (m.kind === 'capture' || m.kind === 'en_passant') {
+        moveSet.set(`${m.to.r},${m.to.c}`, 'capture');
+      } else if (m.to) {
+        moveSet.set(`${m.to.r},${m.to.c}`, 'move');
+      }
+    }
+  }
+
+  let html = '<div class="board-grid" role="grid">';
+  for (let ri = 0; ri < 8; ri++) {
+    for (let ci = 0; ci < 8; ci++) {
+      const r = rows[ri];
+      const c = cols[ci];
+      const isLight = (r + c) % 2 === 0;
+      const piece = board[r][c];
+      const isSel = app.selectedSquare && app.selectedSquare.r === r && app.selectedSquare.c === c;
+      const isLast = last && (
+        (last.from && last.from.r === r && last.from.c === c) ||
+        (last.to && last.to.r === r && last.to.c === c) ||
+        (last.target && last.target.r === r && last.target.c === c)
+      );
+      const isMuddy = mud[r][c];
+      const isFrozen = piece && piece.frozenTurns > 0;
+      const marker = moveSet.get(`${r},${c}`);
+      const tutPulse = app.mode === 'tutorial' && app.tutorialSpec?.highlightSquares?.some((s) => s.r === r && s.c === c);
+
+      html += `
+        <div class="sq ${isLight ? 'light' : 'dark'} ${isSel ? 'selected' : ''} ${isLast ? 'last-move' : ''} ${isMuddy ? 'muddy' : ''} ${isFrozen ? 'frozen-cell' : ''}" data-r="${r}" data-c="${c}" role="gridcell">
+          ${ci === 0 ? `<span class="sq-coord-rank">${8 - r}</span>` : ''}
+          ${ri === 7 ? `<span class="sq-coord-file">${'abcdefgh'[c]}</span>` : ''}
+          ${isMuddy ? '<span class="mud-badge" title="Mud">💧</span>' : ''}
+          ${piece ? `
+            <div class="piece-wrap ${isFrozen ? 'frozen' : ''}" title="${escapeHtml(app.t(`pieces.${piece.type}.name`))} — ${piece.hp}/${piece.maxHp} HP${isMuddy ? ' · ' + app.t('muddyBadge') : ''}${isFrozen ? ' · ' + app.t('frozenBadge') : ''}">
+              ${renderPieceSvg(piece.type, piece.color)}
+              ${renderHpBar(piece.hp, piece.maxHp)}
+            </div>
+          ` : ''}
+          ${marker === 'move' ? '<span class="sq-move-dot"></span>' : ''}
+          ${marker === 'deploy' ? '<span class="sq-deploy-glow"></span>' : ''}
+          ${marker === 'capture' ? '<span class="sq-attack-ring"></span>' : ''}
+          ${marker === 'electric' ? '<span class="sq-attack-ring electric"></span>' : ''}
+          ${marker === 'fire' ? '<span class="sq-attack-ring fire"></span>' : ''}
+          ${marker === 'push_target' || marker === 'push_dest' ? '<span class="sq-push-ring"></span>' : ''}
+          ${tutPulse ? '<span class="sq-tutorial-pulse"></span>' : ''}
+        </div>
+      `;
+    }
+  }
+  html += '</div>';
+  return html;
+}
+
+function renderHpBar(hp, maxHp) {
+  let pips = '';
+  const ratio = hp / Math.max(1, maxHp);
+  const cls = ratio > 0.6 ? 'full' : ratio > 0.35 ? 'mid' : 'low';
+  for (let i = 0; i < maxHp; i++) {
+    pips += `<span class="hp-pip ${i < hp ? cls : ''}"></span>`;
+  }
+  return `<div class="hp-bar">${pips}</div>`;
+}
+
+function renderBoardVfxSvg(flipped) {
+  const toXY = (pos) => {
+    const x = ((flipped ? 7 - pos.c : pos.c) + 0.5) * 12.5;
+    const y = ((flipped ? 7 - pos.r : pos.r) + 0.5) * 12.5;
+    return { x, y };
+  };
+
+  let inner = '';
+
+  // AI suggestion gold arrow
+  if (app.aiSuggestion?.move) {
+    const m = app.aiSuggestion.move;
+    if (m.kind === 'deploy' && m.to) {
+      const p = toXY(m.to);
+      inner += `<circle cx="${p.x}" cy="${p.y}" r="5.5" fill="none" stroke="#facc15" stroke-width="1.2" stroke-dasharray="2 1.2"/>`;
+    } else if (m.from && (m.target || m.to)) {
+      const a = toXY(m.from);
+      const b = toXY(m.target || m.to);
+      inner += `
+        <defs>
+          <marker id="aiArrow" markerWidth="5" markerHeight="5" refX="3.5" refY="2.5" orient="auto">
+            <polygon points="0,0 5,2.5 0,5" fill="#facc15"/>
+          </marker>
+        </defs>
+        <line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="#facc15" stroke-width="1.6" stroke-linecap="round" marker-end="url(#aiArrow)" opacity="0.92"/>
+      `;
+    }
+  }
+
+  // Active lightning / fire VFX beam
+  if (app.vfxBeam) {
+    const a = toXY(app.vfxBeam.from);
+    const b = toXY(app.vfxBeam.target);
+    if (app.vfxBeam.type === 'electric') {
+      const mx = (a.x + b.x) / 2 + (Math.random() - 0.5) * 6;
+      const my = (a.y + b.y) / 2 + (Math.random() - 0.5) * 6;
+      inner += `<polyline points="${a.x},${a.y} ${mx},${my} ${b.x},${b.y}" fill="none" stroke="#fde047" stroke-width="1.8" stroke-linecap="round"/>`;
+      for (const sp of app.vfxBeam.splash || []) {
+        const spXY = toXY(sp);
+        inner += `<line x1="${b.x}" y1="${b.y}" x2="${spXY.x}" y2="${spXY.y}" stroke="#7dd3fc" stroke-width="1.2" stroke-dasharray="2 1"/>`;
+        inner += `<circle cx="${spXY.x}" cy="${spXY.y}" r="4.2" fill="rgba(253,224,71,0.35)" stroke="#fde047" stroke-width="0.9"/>`;
+      }
+    } else if (app.vfxBeam.type === 'fire') {
+      const cx = (a.x + b.x) / 2;
+      const cy = Math.min(a.y, b.y) - 10;
+      inner += `<path d="M ${a.x} ${a.y} Q ${cx} ${cy} ${b.x} ${b.y}" fill="none" stroke="#f97316" stroke-width="2.1" stroke-linecap="round"/>`;
+      inner += `<circle cx="${b.x}" cy="${b.y}" r="5.5" fill="rgba(249,115,22,0.45)" stroke="#fde047" stroke-width="1.1"/>`;
+    }
+  }
+
+  return `<svg class="board-vfx-layer" viewBox="0 0 100 100" preserveAspectRatio="none">${inner}</svg>`;
+}
+
+function renderFloatingDamages(flipped) {
+  return app.floatingDamages.map((f) => {
+    const left = ((flipped ? 7 - f.c : f.c) + 0.5) * 12.5;
+    const top = ((flipped ? 7 - f.r : f.r) + 0.5) * 12.5;
+    return `<div class="floating-dmg" style="left:${left}%;top:${top}%;">${escapeHtml(f.text)}</div>`;
+  }).join('');
+}
+
+function renderLifelineModal() {
+  const k = app.lifelineModal;
+  const spent = app.state.lifelines[app.localColor][k];
+  const myTurn = app.state.turn === app.localColor;
+  const canUse = !spent && (
+    k === 'contest'
+      ? canContestLastMove(app.state, app.localColor)
+      : myTurn && (app.state.status === 'active' || app.state.status === 'check')
+  );
+
+  return `
+    <div class="modal-backdrop" data-close-modal="lifeline">
+      <div class="modal-card compact">
+        <div class="modal-header">
+          <h2>${escapeHtml(app.t(`lifelines.${k}.name`))}</h2>
+          <button class="close-icon-btn" data-close-modal="lifeline">✕</button>
+        </div>
+        <div style="text-align:center;margin:10px 0 14px;">
+          ${renderLifelineIcon(k)}
+        </div>
+        <p style="font-size:0.93rem;color:var(--text-secondary);line-height:1.5;margin:0 0 18px;">
+          ${escapeHtml(app.t(`lifelines.${k}.desc`))}
+        </p>
+        <div style="display:flex;gap:10px;justify-content:flex-end;">
+          <button class="secondary-btn" data-close-modal="lifeline">${escapeHtml(app.t('closeBtn'))}</button>
+          <button id="btn-confirm-lifeline" class="primary-btn" ${canUse ? '' : 'disabled'}>
+            ${spent ? escapeHtml(app.t('lifelineUsed')) : escapeHtml(app.t('activateBtn'))}
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderHelpModal() {
+  const tabs = ['overview', 'pokemon', 'chess', 'lifelines'];
+  let body = '';
+
+  if (app.helpTab === 'overview') {
+    body = `
+      <div class="codex-list">
+        ${app.t('helpOverview').map((line) => `
+          <div class="codex-item" style="grid-template-columns:1fr;">
+            <p style="font-size:0.9rem;color:var(--text-primary);">${escapeHtml(line)}</p>
+          </div>
+        `).join('')}
+      </div>
+    `;
+  } else if (app.helpTab === 'pokemon') {
+    body = `<div class="codex-list">${POKEMON_TYPES.map((pt) => renderCodexItem(pt, true)).join('')}</div>`;
+  } else if (app.helpTab === 'chess') {
+    body = `<div class="codex-list">${['k', 'q', 'r', 'b', 'n', 'p'].map((ct) => renderCodexItem(ct, false)).join('')}</div>`;
+  } else {
+    body = `
+      <div class="codex-list">
+        ${['callFriend', 'fiftyFifty', 'contest'].map((k) => `
+          <div class="codex-item" style="grid-template-columns:84px 1fr;">
+            <div>${renderLifelineIcon(k)}</div>
+            <div class="codex-info">
+              <h3>${escapeHtml(app.t(`lifelines.${k}.name`))}</h3>
+              <p>${escapeHtml(app.t(`lifelines.${k}.desc`))}</p>
+            </div>
+          </div>
+        `).join('')}
+        <div class="codex-item" style="grid-template-columns:1fr;">
+          <div class="codex-info">
+            <h3>🎯 ${escapeHtml(app.t('penalty.title'))}</h3>
+            <p>${escapeHtml(app.t('penalty.dragHint'))}</p>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="modal-backdrop" data-close-modal="help">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2>${escapeHtml(app.t('helpBtn'))}</h2>
+          <button class="close-icon-btn" data-close-modal="help">✕</button>
+        </div>
+        <div class="tabs-row">
+          ${tabs.map((tab) => `
+            <button class="tab-btn ${app.helpTab === tab ? 'active' : ''}" data-help-tab="${tab}">
+              ${escapeHtml(app.t(`helpTabs.${tab}`))}
+            </button>
+          `).join('')}
+        </div>
+        ${body}
+      </div>
+    </div>
+  `;
+}
+
+function renderCodexItem(type, isPoke) {
+  const info = app.t(`pieces.${type}`);
+  const grid = DIAGRAMS[type];
+  return `
+    <div class="codex-item">
+      <div class="codex-thumb">
+        ${isPoke ? `<img src="${POKEMON_CARD_ART[type]}" alt="${escapeHtml(info.name)}" />` : renderPieceSvg(type, 'w')}
+      </div>
+      <div class="codex-info">
+        <h3>
+          ${escapeHtml(info.name)}
+          <span class="hp-chip">${info.hp} ${escapeHtml(app.t('hpLabel'))}</span>
+          <span style="font-size:0.72rem;color:var(--gold-soft);">${escapeHtml(info.role)}</span>
+        </h3>
+        <p>${escapeHtml(info.desc)}</p>
+      </div>
+      ${grid ? `
+        <div class="diagram-5x5" aria-label="${escapeHtml(info.name)} diagram">
+          ${grid.flat().map((cell) => {
+            const cls = cell ? cell.toLowerCase() : '';
+            return `<div class="dg-cell ${cls}">${cell}</div>`;
+          }).join('')}
+        </div>
+      ` : '<div></div>'}
+    </div>
+  `;
+}
+
+function renderPenaltyModal() {
+  return `
+    <div class="modal-backdrop">
+      <div class="modal-card penalty-modal">
+        <div class="modal-header">
+          <h2>🎯 ${escapeHtml(app.t('penalty.title'))}</h2>
+          ${app.penaltySession?.mode === 'practice' ? `<button class="close-icon-btn" id="btn-close-practice">✕</button>` : ''}
+        </div>
+        <div id="penalty-hud-slot"></div>
+        <div id="penalty-viewport" class="penalty-viewport"></div>
+        <div id="penalty-footer-slot"></div>
+      </div>
+    </div>
+  `;
+}
+
+function renderPenaltyHud() {
+  const hud = document.getElementById('penalty-hud-slot');
+  const foot = document.getElementById('penalty-footer-slot');
+  const s = app.penaltySession;
+  if (!hud || !foot || !s) return;
+
+  const reasonKey = s.reason === 'contest' ? 'penalty.reasonContest' : s.reason === 'settlement' ? 'penalty.reasonSettlement' : 'penalty.reasonPractice';
+  hud.innerHTML = `
+    <div class="penalty-hud">
+      <div>
+        <strong style="color:var(--gold-soft);">${escapeHtml(app.t(reasonKey))}</strong>
+        ${s.overtime ? `<span class="hp-chip" style="margin-left:8px;border-color:#ef4444;color:#fca5a5;">${escapeHtml(app.t('penalty.overtimeLabel'))}</span>` : ''}
+      </div>
+      <div class="penalty-score-box">
+        <span class="score-pill ${s.currentShooter === 'w' ? 'active' : ''}">♔ ${escapeHtml(app.t('white'))}: ${s.scores.w}</span>
+        ${s.mode !== 'practice' ? `<span class="score-pill ${s.currentShooter === 'b' ? 'active' : ''}">♚ ${escapeHtml(app.t('black'))}: ${s.scores.b}</span>` : ''}
+      </div>
+      <div style="font-size:0.84rem;">
+        ${escapeHtml(app.t('penalty.shotsLeft'))}: <strong>${s.shotsRemaining[s.currentShooter]}</strong>
+      </div>
+    </div>
+  `;
+
+  if (s.winner) {
+    const winLabel = s.mode === 'practice'
+      ? `${s.scores.w}/5`
+      : app.t('penalty.winBanner', { winner: app.t(s.winner === 'w' ? 'white' : 'black') });
+    foot.innerHTML = `
+      <div class="penalty-footer">
+        <strong style="font-size:1rem;">🏆 ${escapeHtml(winLabel)}</strong>
+        <div style="display:flex;gap:8px;">
+          ${s.mode === 'practice'
+            ? `<button id="btn-practice-again" class="primary-btn">${escapeHtml(app.t('penalty.practiceResetBtn'))}</button>
+               <button id="btn-practice-close" class="secondary-btn">${escapeHtml(app.t('penalty.closePracticeBtn'))}</button>`
+            : s.mode === 'solo'
+              ? `<button id="btn-penalty-continue" class="primary-btn">${escapeHtml(app.t('penalty.continueBtn'))}</button>`
+              : ''
+          }
+        </div>
+      </div>
+    `;
+    document.getElementById('btn-penalty-continue')?.addEventListener('click', finishLocalPenalty);
+    document.getElementById('btn-practice-again')?.addEventListener('click', () => openLocalPenalty('practice', 'w', true));
+    document.getElementById('btn-practice-close')?.addEventListener('click', () => {
+      closePenaltyModal();
+      if (app.mode === 'tutorial') advanceTutorial();
+    });
+  } else {
+    const isMy = s.mode === 'practice' || s.currentShooter === app.localColor;
+    foot.innerHTML = `
+      <div class="penalty-footer">
+        <span>${escapeHtml(app.penaltyMessage || (isMy ? app.t('penalty.dragHint') : app.t('penalty.waitingShooter')))}</span>
+      </div>
+    `;
+  }
+}
+
+/* ---------- Event Binding ---------- */
+function bindDomEvents() {
+  document.querySelectorAll('[data-lang]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      app.lang = saveLanguage(btn.dataset.lang);
+      app.t = makeTranslator(app.lang);
+      render();
+    });
+  });
+
+  document.getElementById('btn-mute')?.addEventListener('click', () => {
+    app.muted = !app.muted;
+    setMuted(app.muted);
+    render();
+  });
+
+  document.getElementById('btn-help')?.addEventListener('click', () => {
+    app.helpModalOpen = true;
+    render();
+  });
+
+  document.getElementById('btn-menu')?.addEventListener('click', () => {
+    disconnectWs();
+    app.screen = 'menu';
+    app.mode = null;
+    render();
+  });
+
+  // Landing actions
+  document.querySelectorAll('[data-diff]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      app.difficulty = btn.dataset.diff;
+      render();
+    });
+  });
+
+  document.getElementById('btn-start-solo')?.addEventListener('click', startSoloGame);
+  document.getElementById('btn-start-tutorial')?.addEventListener('click', () => startTutorial(0));
+  document.getElementById('btn-create-room')?.addEventListener('click', createOnlineRoom);
+  document.getElementById('btn-join-room')?.addEventListener('click', () => {
+    const val = document.getElementById('input-room-code')?.value;
+    joinOnlineRoom(val);
+  });
+  document.getElementById('btn-practice-penalty')?.addEventListener('click', () => {
+    openLocalPenalty('practice', 'w', true);
+  });
+
+  document.querySelectorAll('[data-open-help-pokemon]').forEach((el) => {
+    el.addEventListener('click', () => {
+      app.helpTab = 'pokemon';
+      app.helpModalOpen = true;
+      render();
+    });
+  });
+
+  // Board squares
+  document.querySelectorAll('.sq').forEach((sq) => {
+    sq.addEventListener('click', () => {
+      handleSquareClick(Number(sq.dataset.r), Number(sq.dataset.c));
+    });
+  });
+
+  // Cards
+  document.querySelectorAll('.poke-card').forEach((el) => {
+    el.addEventListener('click', (e) => {
+      if (e.target.closest('.poke-card-info-btn')) return;
+      handleCardClick(el.dataset.card);
+    });
+  });
+
+  document.querySelectorAll('.poke-card-info-btn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      app.helpTab = 'pokemon';
+      app.helpModalOpen = true;
+      render();
+    });
+  });
+
+  document.getElementById('btn-cancel-sel')?.addEventListener('click', () => {
+    app.selectedCard = null;
+    app.selectedSquare = null;
+    app.pushPhase = null;
+    app.legalMovesForSelection = [];
+    render();
+  });
+  document.getElementById('btn-cancel-sel-top')?.addEventListener('click', () => {
+    app.selectedCard = null;
+    app.selectedSquare = null;
+    app.pushPhase = null;
+    app.legalMovesForSelection = [];
+    render();
+  });
+
+  // Lifelines
+  document.querySelectorAll('[data-lifeline]').forEach((btn) => {
+    btn.addEventListener('click', () => openLifelineModal(btn.dataset.lifeline));
+  });
+  document.getElementById('btn-confirm-lifeline')?.addEventListener('click', () => {
+    if (app.lifelineModal) activateLifeline(app.lifelineModal);
+  });
+
+  document.getElementById('btn-apply-advice')?.addEventListener('click', () => {
+    if (app.aiSuggestion?.move) sendOrApplyMove(app.aiSuggestion.move);
+  });
+
+  // Contest mate button
+  document.getElementById('btn-contest-mate')?.addEventListener('click', () => {
+    activateLifeline('contest');
+  });
+
+  // Penalty settlement
+  document.getElementById('btn-settle-penalty')?.addEventListener('click', () => {
+    if (app.mode === 'multiplayer') {
+      app.ws?.send(JSON.stringify({ type: 'propose_penalty' }));
+    } else {
+      openLocalPenalty('settlement', app.localColor, false);
+    }
+  });
+  document.getElementById('btn-accept-penalty')?.addEventListener('click', () => {
+    app.ws?.send(JSON.stringify({ type: 'respond_penalty', accept: true }));
+  });
+  document.getElementById('btn-decline-penalty')?.addEventListener('click', () => {
+    app.ws?.send(JSON.stringify({ type: 'respond_penalty', accept: false }));
+  });
+
+  // Room invite copy
+  document.getElementById('btn-copy-link')?.addEventListener('click', async () => {
+    const url = `${location.origin}/?room=${app.roomCode}`;
+    try {
+      await navigator.clipboard.writeText(url);
+    } catch {
+      const tmp = document.createElement('input');
+      tmp.value = url;
+      document.body.appendChild(tmp);
+      tmp.select();
+      document.execCommand('copy');
+      tmp.remove();
+    }
+    app.linkCopied = true;
+    showToast(app.t('linkCopied'));
+    render();
+    setTimeout(() => { app.linkCopied = false; render(); }, 2200);
+  });
+
+  // Resign / New Game / Rematch
+  document.getElementById('btn-resign')?.addEventListener('click', () => {
+    if (app.mode === 'multiplayer') {
+      app.ws?.send(JSON.stringify({ type: 'resign' }));
+    } else {
+      app.state.status = 'resigned';
+      app.state.winner = oppositeColor(app.localColor);
+      app.state.winReason = 'resign';
+      render();
+    }
+  });
+  document.getElementById('btn-new-game')?.addEventListener('click', startSoloGame);
+  document.getElementById('btn-rematch')?.addEventListener('click', () => {
+    app.ws?.send(JSON.stringify({ type: 'rematch' }));
+  });
+
+  // Tutorial nav
+  document.getElementById('btn-tut-next')?.addEventListener('click', () => advanceTutorial());
+  document.getElementById('btn-tut-exit')?.addEventListener('click', () => {
+    app.screen = 'menu';
+    app.mode = null;
+    render();
+  });
+
+  // Close practice modal
+  document.getElementById('btn-close-practice')?.addEventListener('click', () => {
+    closePenaltyModal();
+  });
+
+  // Help tabs & modal dismissal
+  document.querySelectorAll('[data-help-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      app.helpTab = btn.dataset.helpTab;
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-close-modal]').forEach((el) => {
+    el.addEventListener('click', (e) => {
+      if (e.target !== el) return;
+      const which = el.dataset.closeModal;
+      if (which === 'help') app.helpModalOpen = false;
+      if (which === 'lifeline') app.lifelineModal = null;
+      render();
+    });
+  });
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// Auto-join room link if ?room=CODE is present on load
+render();
+const initialRoom = new URLSearchParams(location.search).get('room');
+if (initialRoom) {
+  joinOnlineRoom(initialRoom);
+}
