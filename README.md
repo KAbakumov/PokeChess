@@ -4,6 +4,12 @@
 
 **PokéChess Arena** is a mobile-friendly web game that combines classic Chess with **Pokémon cards**, **Hit Points (HP)**, *Who Wants to Be a Millionaire*-style **Lifelines** (including a Depth-10+ AI advisor), and a **3D Three.js "Chapayev" Penalty shootout** mini-game. Playable in both **English** and **Russian**, with **no time limit**.
 
+### Pokémon Roster
+
+| Jigglypuff | Graveler | Grimer | Pikachu | Charmander |
+| :---: | :---: | :---: | :---: | :---: |
+| ![Jigglypuff](public/assets/card_jigglypuff.jpg) | ![Graveler](public/assets/card_graveler.jpg) | ![Grimer](public/assets/card_grimer.jpg) | ![Pikachu](public/assets/card_pikachu.jpg) | ![Charmander](public/assets/card_charmander.jpg) |
+
 ---
 
 ## Features
@@ -14,7 +20,7 @@
 - **3D "Chapayev" Physics Penalty Series** built with Three.js (plus automatic 2D Canvas fallback).
 - **No Time Limit** — Play casually or competitively at your own pace.
 - **Bilingual (English & Russian)** — Instant `EN` / `RU` switcher persisted in both cookies (`pokechess_lang`) and `localStorage`.
-- **Responsive Mobile & Desktop UI** with sound effects (mute toggle), live visual effects (chain lightning, fire arcs, mud aura, ice crystals, floating `-1 HP` / `KO!` damage), and a tabbed **Rules & Help** encyclopedia with 5×5 movement/attack diagrams.
+- **Responsive Mobile & Desktop UI** with sound effects (mute toggle), live visual effects (recursive chain lightning, fire arcs, mud aura, ice crystals, floating `-1 HP` / `KO!` damage), and a tabbed **Rules & Help** encyclopedia with 5×5 movement/attack diagrams.
 
 ---
 
@@ -25,13 +31,13 @@ At the start of every match, both players receive the same **5 Pokémon cards**:
 
 Whenever your first row (**Rank 1** for White, **Rank 8** for Black) has an empty square, you may spend a **turn** to deploy one of your unplayed Pokémon cards onto any empty first-row cell (as long as it does not leave your King in check).
 
-| Pokémon | Move | Attack / Special Ability |
-| --- | --- | --- |
-| **Jigglypuff** | Slides any distance in all 8 directions (like a Queen). | Cannot attack. Used to block lanes, shield your King, and control space. |
-| **Graveler** | Moves 1 cell in any direction to an empty square. | Cannot attack. **Push:** Move any adjacent piece (yours or opponent's) by 1 cell in any direction to an empty square (cannot cause captures). |
-| **Grimer** | Moves 1 cell in any direction to an empty square. | Cannot attack. **Mud Aura:** All 8 cells around Grimer become **muddy**. Any piece standing in mud can only move to adjacent cells (1 step) until Grimer moves away (distant cells immediately clear). |
-| **Pikachu** | Walks 1–2 cells in any direction to an empty square. | **Chain Lightning:** Attacks an adjacent enemy piece **in place** (does not move on KO). The target **and all pieces adjacent to it** (friendly or enemy) lose **1 HP** — except Pikachu itself, which does not conduct electricity. |
-| **Charmander** | Walks 1–2 cells orthogonally (`+` shape) to an empty square. | **Ranged Fire:** Attacks **in place** along **Knight L-shape** squares over blockers, dealing **1 HP** damage to the target. |
+| Card | Pokémon | Move | Attack / Special Ability |
+| :---: | --- | --- | --- |
+| <img src="public/assets/card_jigglypuff.jpg" width="96" alt="Jigglypuff" /> | **Jigglypuff** | Slides any distance in all 8 directions (like a Queen). | Cannot attack. Used to block lanes, shield your King, and control space. |
+| <img src="public/assets/card_graveler.jpg" width="96" alt="Graveler" /> | **Graveler** | Moves 1 cell in any direction to an empty square. | Cannot attack. **Push:** Move any adjacent piece (yours or opponent's) by 1 cell in any direction to an empty square (cannot cause captures). |
+| <img src="public/assets/card_grimer.jpg" width="96" alt="Grimer" /> | **Grimer** | Moves 1 cell in any direction to an empty square. | Cannot attack. **Mud Aura:** All 8 cells around Grimer become **muddy**. Any piece standing in mud can only move to adjacent cells (1 step) until Grimer moves away (distant cells immediately clear). |
+| <img src="public/assets/card_pikachu.jpg" width="96" alt="Pikachu" /> | **Pikachu** | Walks 1–2 cells in any direction to an empty square. | **Recursive Chain Lightning:** Attacks an adjacent enemy piece **in place** (does not move on KO). Electricity conducts **recursively with unlimited length** through every 8-way adjacent piece (both opponent's and player's), dealing **1 HP** damage to every shocked piece. **Pikachu itself does not conduct electricity** (it is immune and blocks chains from passing through it). |
+| <img src="public/assets/card_charmander.jpg" width="96" alt="Charmander" /> | **Charmander** | Walks 1–2 cells orthogonally (`+` shape) to an empty square. | **Ranged Fire:** Attacks **in place** along **Knight L-shape** squares over blockers, dealing **1 HP** damage to the target. |
 
 #### Charmander Movement & Attack Diagram
 `C` = Charmander, `W` = Walk (1–2 orthogonal), `H` = Hit with Fire (Knight L-shape):
@@ -52,7 +58,7 @@ _ _ H W H _ _
 ### 3. Lifelines (Once Per Game, Per Player)
 Each player can activate each lifeline **once per match** during their turn:
 
-- **Call a Friend** — Consults the built-in Web Worker AI (iterative-deepening Principal Variation Search with Zobrist transposition table, null-move pruning, and LMR) at **depth 10+** to recommend the strongest move aware of Pokémon, HP, mud, and rules. Does not consume your turn.
+- **Call a Friend** — Consults the built-in Web Worker AI (iterative-deepening Principal Variation Search with Zobrist transposition table, null-move pruning, and LMR) at **depth 10+** to recommend the strongest move aware of Pokémon, HP, recursive chain lightning, mud, and rules. Does not consume your turn.
 - **50:50** — Randomly freezes **half** of the opponent's pieces for their **next turn only**. Frozen pieces display ice crystals and cannot move or attack until they thaw after that turn.
 - **Contest Move** *(gavel icon)* — Challenges the opponent's previous move (including **Checkmate!**) in a **3D Chapayev Penalty Series**. If you win, their move is **reversed** and banned for their retry so they must pick a different move.
 
@@ -62,10 +68,12 @@ The penalty mini-game triggers in two scenarios:
 2. When very few pieces remain or no meaningful progress can be made (low material, stalemate, or stagnation), players can agree to **Settle via Penalty Series**.
 
 **Penalty Rules:**
-- Played on a 3D Three.js chessboard with rigid-disc sliding & collision physics.
+- Played on a 3D Three.js chessboard over a wooden tabletop with **240 Hz fixed-timestep physics**: pieces can hop, bounce, wobble when grazed, spin, topple onto their sides, roll along their tapered profiles, and tumble off the board edge onto the table below.
 - You get **5 pawns** lined up on your first row and **5 shots**; the opponent's **King** spawns randomly on the opposite first row.
-- Drag/flick a pawn (touch or mouse) with a live aiming arrow to knock the opponent's King. Each hit scores **+1 point** and respawns the King at a new random location.
-- Each player shoots all 5 pawns sequentially. Higher score wins; ties enter **sudden-death overtime** (1 extra pawn each per round until one player scores and the other misses).
+- **Fired pawns stay on the board** as obstacles for subsequent shots, but **each pawn can only be flicked once**.
+- Drag/flick an unused pawn (touch or mouse) with a live aiming arrow to **knock down (topple) or knock off the board** the opponent's King.
+- **Only the King respawns**, and **only when knocked down or off the board** (awarding **+1 point**). If a shot misses or only nudges the King while it stays standing on the board, no point is scored and the King remains at its new spot.
+- Each player shoots all 5 pawns sequentially (against AI with calibrated distance power and fair human-like randomness). Higher score wins; ties enter **sudden-death overtime** (1 extra pawn each per round until one player scores and the other misses).
 
 ### 5. Endgame
 Matches end with **Checkmate**, resignation, or a **Penalty Series** settlement. Just like any other move, Checkmate can be contested once per game via the **Contest Move** lifeline.
