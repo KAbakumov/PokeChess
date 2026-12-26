@@ -360,16 +360,7 @@ export function generatePiecePseudoMoves(state, r, c, mudGrid = null) {
       }
     }
   } else if (p.type === 'n') {
-    if (inMud) {
-      // Stuck in mud: Knight crawls 1 empty adjacent cell so it can escape!
-      for (const [dr, dc] of DIRS_8) {
-        const nr = r + dr;
-        const nc = c + dc;
-        if (inBounds(nr, nc) && !board[nr][nc]) {
-          moves.push({ kind: 'move', from: { r, c }, to: { r: nr, c: nc } });
-        }
-      }
-    } else {
+    if (!inMud) {
       for (const [dr, dc] of KNIGHT_OFFSETS) {
         const nr = r + dr;
         const nc = c + dc;
@@ -382,6 +373,7 @@ export function generatePiecePseudoMoves(state, r, c, mudGrid = null) {
         }
       }
     }
+    // Stuck in mud: Knight only jumps >1 cell so it cannot move at all until Grimer moves away.
   } else if (p.type === 'b' || p.type === 'r' || p.type === 'q') {
     const dirs = p.type === 'b' ? DIRS_DIAG : p.type === 'r' ? DIRS_ORTHO : DIRS_8;
     const maxSteps = inMud ? 1 : 7;

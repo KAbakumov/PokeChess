@@ -217,9 +217,9 @@ export function evaluateState(state) {
         val += CENTER_BONUS[pr][c] * 0.85;
       }
 
-      // Mud penalty for mobile pieces caught in Grimer's aura
+      // Mud penalty for mobile pieces caught in Grimer's aura (Knights cannot move at all)
       if (mud[r][c] && ['q', 'r', 'b', 'n', 'jigglypuff', 'pikachu', 'charmander'].includes(p.type)) {
-        val -= p.type === 'q' ? 85 : p.type === 'r' ? 50 : 35;
+        val -= p.type === 'n' ? 110 : p.type === 'q' ? 85 : p.type === 'r' ? 50 : 35;
       }
 
       // Freeze penalty
@@ -229,19 +229,20 @@ export function evaluateState(state) {
 
       // Slight bonus for active Pokémon controlling center / threatening isolated enemy clusters
       if (p.type === 'grimer') {
-        // Count enemy pieces slowed by mud vs own
-        let enemySlow = 0;
-        let ownSlow = 0;
+        // Count enemy pieces slowed/immobilized by mud vs own
+        let enemyMud = 0;
+        let ownMud = 0;
         for (const [dr, dc] of DIRS_8) {
           const nr = r + dr;
           const nc = c + dc;
           if (nr < 0 || nr > 7 || nc < 0 || nc > 7) continue;
           const q = board[nr][nc];
           if (q && ['q', 'r', 'b', 'n', 'jigglypuff'].includes(q.type)) {
-            if (q.color === p.color) ownSlow++; else enemySlow++;
+            const weight = q.type === 'n' ? 2 : 1;
+            if (q.color === p.color) ownMud += weight; else enemyMud += weight;
           }
         }
-        val += enemySlow * 32 - ownSlow * 18;
+        val += enemyMud * 32 - ownMud * 18;
       } else if (p.type === 'pikachu') {
         // Bonus for threatening an isolated conductive enemy chain without touching friendly pieces
         let bestClusterBonus = 0;

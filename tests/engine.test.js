@@ -94,15 +94,27 @@ function testGrimerMudAura() {
   const qMoves = getLegalMovesForSquare(s, 4, 3);
   assert.ok(qMoves.every((m) => Math.max(Math.abs(m.to.r - 4), Math.abs(m.to.c - 3)) === 1), 'Muddy Queen max 1 step');
   const nMoves = getLegalMovesForSquare(s, 3, 3);
-  assert.ok(nMoves.every((m) => Math.max(Math.abs(m.to.r - 3), Math.abs(m.to.c - 3)) === 1), 'Muddy Knight crawls 1 step');
+  assert.strictEqual(nMoves.length, 0, 'Muddy Knight cannot move at all');
 
-  // Move Grimer away -> mud clears
+  // Verify King standing next to Grimer is unaffected for normal 1-cell moves
+  const sk = createInitialState();
+  sk.board = createEmptyBoard();
+  sk.board[4][4] = createPiece('grimer', 'b', 'bg');
+  sk.board[4][3] = createPiece('k', 'w', 'wk');
+  sk.board[0][7] = createPiece('k', 'b', 'bk');
+  const kMoves = getLegalMovesForSquare(sk, 4, 3);
+  assert.ok(kMoves.length > 0, 'Muddy King retains normal 1-cell moves');
+  assert.ok(kMoves.every((m) => Math.max(Math.abs(m.to.r - 4), Math.abs(m.to.c - 3)) === 1), 'King moves 1 cell as usual');
+
+  // Move Grimer away -> mud clears for both Queen and Knight
   s.turn = 'b';
   const grimerMove = getLegalMovesForSquare(s, 4, 4).find((m) => m.to.r === 5 && m.to.c === 5);
   const res = commitMove(s, grimerMove);
   const qMovesAfter = getLegalMovesForSquare(res.state, 4, 3);
   assert.ok(qMovesAfter.some((m) => m.to.c === 0), 'Queen slides freely once Grimer moves away');
-  console.log('✓ Grimer dynamic mud restricts adjacent pieces and clears when Grimer moves');
+  const nMovesAfter = getLegalMovesForSquare(res.state, 3, 3);
+  assert.ok(nMovesAfter.some((m) => Math.abs(m.to.r - 3) === 2 || Math.abs(m.to.c - 3) === 2), 'Knight jumps freely once Grimer moves away');
+  console.log('✓ Grimer dynamic mud immobilizes Knights, preserves normal directions & Kings, clears when Grimer moves');
 }
 
 function testPikachuRecursiveChainLightning() {
