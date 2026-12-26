@@ -73,10 +73,86 @@ describe('3D Chapayev Penalty Physics & AI Aim', () => {
         vx: shot.vx,
         vz: shot.vz,
         spin: shot.spin,
+        hitY: shot.hitY,
+        hitOffsetX: shot.hitOffsetX,
+        hitOffsetZ: shot.hitOffsetZ,
       });
       if (sim.scored) hits++;
     }
     const rate = hits / trials;
     assert.ok(rate >= 0.25 && rate <= 0.85, `Expected fair AI hit rate [0.25, 0.85], got ${rate}`);
+  });
+
+  it('scores cleanly and stays upright along its lane on a low centered skill shot', () => {
+    const glide = simulateShotHeadless({
+      pawnX: 0,
+      kingX: 3.5,
+      vx: 0,
+      vz: -18.5,
+      hitY: 0.15,
+      hitOffsetX: 0,
+    });
+    assert.equal(glide.pawn.toppled, false);
+    assert.equal(glide.pawn.x, 0);
+
+    const res = simulateShotHeadless({
+      pawnX: 0,
+      kingX: 0,
+      vx: 0,
+      vz: -18.5,
+      hitY: 0.15,
+      hitOffsetX: 0,
+    });
+    assert.equal(res.scored, true);
+  });
+
+  it('topples and rolls short on a high head strike', () => {
+    const res = simulateShotHeadless({
+      pawnX: 0,
+      kingX: 0,
+      vx: 0,
+      vz: -22.0,
+      hitY: 0.80,
+      hitOffsetX: 0,
+    });
+    assert.equal(res.pawn.toppled, true);
+    assert.equal(res.scored, false);
+    assert.ok(res.pawn.z > -2.5, `Expected pawn to stall short of King, got z=${res.pawn.z}`);
+  });
+
+  it('tips over and falls short on a careless hard mid-height slam', () => {
+    const res = simulateShotHeadless({
+      pawnX: 0,
+      kingX: 0,
+      vx: 0,
+      vz: -24.0,
+      hitY: 0.48,
+      hitOffsetX: 0,
+    });
+    assert.equal(res.pawn.toppled, true);
+    assert.equal(res.scored, false);
+  });
+
+  it('deflects, spins, and misses the King on an off-center edge strike', () => {
+    const res = simulateShotHeadless({
+      pawnX: 0,
+      kingX: 0,
+      vx: 0,
+      vz: -19.0,
+      hitY: 0.20,
+      hitOffsetX: 0.30,
+    });
+    assert.ok(Math.abs(res.pawn.yaw) > 0.8, `Expected noticeable yaw spin, got ${res.pawn.yaw}`);
+    assert.ok(Math.abs(res.pawn.x) > 0.5, `Expected lateral deflection, got x=${res.pawn.x}`);
+    assert.equal(res.scored, false);
+  });
+
+  it('deflects and spins symmetrically for left vs right off-center strikes', () => {
+    const left = simulateShotHeadless({ pawnX: 0, kingX: 3.5, vx: 0, vz: -18.0, hitY: 0.20, hitOffsetX: -0.28 });
+    const right = simulateShotHeadless({ pawnX: 0, kingX: -3.5, vx: 0, vz: -18.0, hitY: 0.20, hitOffsetX: 0.28 });
+    assert.ok(Math.abs(left.pawn.x) > 0.5 && Math.sign(left.pawn.x) === -Math.sign(right.pawn.x), `Expected opposite X deflections: left=${left.pawn.x}, right=${right.pawn.x}`);
+    assert.ok(left.pawn.yaw < 0 && right.pawn.yaw > 0, `Expected opposite yaw signs: left=${left.pawn.yaw}, right=${right.pawn.yaw}`);
+    assert.ok(Math.abs(left.pawn.x + right.pawn.x) < 0.05);
+    assert.ok(Math.abs(left.pawn.yaw + right.pawn.yaw) < 0.05);
   });
 });

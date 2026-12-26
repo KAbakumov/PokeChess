@@ -23,6 +23,9 @@ const FIXED_DT = 1 / 240;
 const MAX_FRAME_SUBSTEPS = 12;
 
 const PAWN_RADIUS = 0.36;
+const PAWN_HEIGHT = 0.92;
+const PAWN_SWEET_Y = 0.18;
+const DEFAULT_HIT_Y = 0.20;
 const PAWN_MASS = 1.0;
 const PAWN_CRIT_TILT = 0.52;
 
@@ -34,8 +37,8 @@ const TOPPLED_ANGLE = 1.38;
 const KNOCKED_TILT_THRESHOLD = 1.25;
 
 const FRICTION_SLIDE = 1.55;
-const FRICTION_ROLL = 0.92;
-const FRICTION_AXIAL = 2.4;
+const FRICTION_ROLL = 1.05;
+const FRICTION_AXIAL = 4.6;
 const SPIN_DAMP = 2.2;
 const RESTITUTION = 0.88;
 const FLOOR_RESTITUTION = 0.38;
@@ -164,6 +167,16 @@ function stepPhysicsTick(bodies, king, dt, hooks = {}) {
         b.tiltAngle = TOPPLED_ANGLE;
         if (Math.abs(b.tiltVel) > 1.0) {
           onClack(Math.min(0.85, Math.abs(b.tiltVel) / 7));
+          const axX = Math.sin(b.tiltDir);
+          const axZ = Math.cos(b.tiltDir);
+          const prX = Math.cos(b.tiltDir);
+          const prZ = -Math.sin(b.tiltDir);
+          const vAx = b.vx * axX + b.vz * axZ;
+          const vPr = b.vx * prX + b.vz * prZ;
+          const dampedAx = vAx * 0.56;
+          const kickPr = vPr + Math.sign(b.omegaY || (vPr >= 0 ? 1 : -1)) * Math.abs(vAx) * 0.14;
+          b.vx = dampedAx * axX + kickPr * prX;
+          b.vz = dampedAx * axZ + kickPr * prZ;
           b.tiltVel = -b.tiltVel * 0.30;
           b.vy = Math.max(b.vy, Math.min(0.9, Math.abs(b.tiltVel) * 0.14));
         } else {
@@ -176,7 +189,7 @@ function stepPhysicsTick(bodies, king, dt, hooks = {}) {
 
     // Surface friction (only when touching board/table)
     if (onSurface) {
-      const isSideways = b.toppled || b.tiltAngle > 1.1;
+      const isSideways = b.toppled || b.tiltAngle > 1.05;
       if (isSideways) {
         // Decompose velocity into axial (along tiltDir) and rolling (perpendicular)
         const axX = Math.sin(b.tiltDir);
@@ -194,7 +207,7 @@ function stepPhysicsTick(bodies, king, dt, hooks = {}) {
         if (Math.abs(nextPerp) > 0.08) {
           const dRoll = (nextPerp / (b.radius * 0.7)) * dt;
           b.rollAngle += dRoll;
-          b.tiltDir += dRoll * 0.08;
+          b.tiltDir += dRoll * 0.14;
         }
 
         const nAxX = Math.sin(b.tiltDir);
@@ -340,6 +353,95 @@ function bodiesSettled(bodies) {
 }
 
 /**
+ * Applies a flick impulse at the exact 3D touch point on a pawn.
+ * Low, centered hits glide cleanly toward the King; high, off-center, or overly hard hits
+ * partition energy into tipping torque, yaw spin, sideways deflection, and toppled-rolling drag.
+ */
+function applyFlickImpulse(pawn, rawVx, rawVz, {
+  hitY = DEFAULT_HIT_Y,
+  hitOffsetX = 0,
+  hitOffsetZ = 0,
+  spin = 0,
+} = {}) {
+  const speed = Math.hypot(rawVx, rawVz);
+  const scale = speed > MAX_FLICK_SPEED ? MAX_FLICK_SPEED / speed : 1;
+  const nvx = rawVx * scale;
+  const nvz = rawVz * scale;
+  const S = Math.hypot(nvx, nvz);
+  const ux = S > 1e-5 ? nvx / S : 0;
+  const uz = S > 1e-5 ? nvz / S : -1;
+
+  const hy = Math.max(0.04, Math.min(PAWN_HEIGHT, Number.isFinite(hitY) ? hitY : DEFAULT_HIT_Y));
+  let rx = Number.isFinite(hitOffsetX) ? hitOffsetX : 0;
+  let rz = Number.isFinite(hitOffsetZ) ? hitOffsetZ : 0;
+  const rMag = Math.hypot(rx, rz);
+  if (rMag > PAWN_RADIUS) {
+    rx = (rx / rMag) * PAWN_RADIUS;
+    rz = (rz / rMag) * PAWN_RADIUS;
+  }
+
+  // Right-side perpendicular relative to shot direction (for (0, -1), px=+1, pz=0)
+  const px = -uz;
+  const pz = ux;
+  const lat = rx * px + rz * pz;
+  const latNorm = Math.max(-1, Math.min(1, lat / PAWN_RADIUS));
+  const highNorm = Math.max(0, hy - PAWN_SWEET_Y) / (PAWN_HEIGHT - PAWN_SWEET_Y);
+
+  // Partition linear vs rotational energy
+  const linFactor = 1 / (1 + 0.78 * highNorm * highNorm + 0.55 * latNorm * latNorm);
+
+  // Deflect linear path opposite the struck side (right-side hit pushes left)
+  const deflect = -latNorm * 0.28;
+  const cosD = Math.cos(deflect);
+  const sinD = Math.sin(deflect);
+  const dirX = ux * cosD + px * sinD;
+  const dirZ = uz * cosD + pz * sinD;
+
+  pawn.vx = dirX * S * linFactor;
+  pawn.vz = dirZ * S * linFactor;
+  // Right-hand rule: right-side hit pushed forward imparts +Y CCW spin
+  pawn.omegaY = spin + latNorm * S * 1.15;
+  pawn.vy = Math.min(2.3, S * (0.03 + 0.08 * highNorm + Math.max(0, S - 19.5) * 0.012));
+
+  const baseWobble = S * (0.08 + 0.16 * (hy / PAWN_HEIGHT));
+  const heightTorque = S * highNorm * 0.74;
+  const overPowerTorque = Math.max(0, S - 19.5) * (0.28 + 0.60 * (hy / PAWN_HEIGHT));
+  const sideTorque = Math.abs(latNorm) * S * 0.38;
+  pawn.tiltVel = baseWobble + heightTorque + overPowerTorque + sideTorque;
+  pawn.tiltDir = Math.atan2(pawn.vx, pawn.vz) + latNorm * 0.65;
+
+  return {
+    rawVx: nvx,
+    rawVz: nvz,
+    hitY: hy,
+    hitOffsetX: rx,
+    hitOffsetZ: rz,
+    vx: pawn.vx,
+    vz: pawn.vz,
+    omegaY: pawn.omegaY,
+  };
+}
+
+function getStrikeQualityColor(hitY, hitOffsetX = 0, hitOffsetZ = 0, aimX = 0, aimZ = -1) {
+  const highNorm = Math.max(0, hitY - PAWN_SWEET_Y) / (PAWN_HEIGHT - PAWN_SWEET_Y);
+  const aimLen = Math.hypot(aimX, aimZ);
+  let latNorm;
+  if (aimLen > 1e-4) {
+    const ux = aimX / aimLen;
+    const uz = aimZ / aimLen;
+    const px = -uz;
+    const pz = ux;
+    latNorm = Math.min(1, Math.abs(hitOffsetX * px + hitOffsetZ * pz) / PAWN_RADIUS);
+  } else {
+    latNorm = Math.min(1, Math.hypot(hitOffsetX, hitOffsetZ) / PAWN_RADIUS);
+  }
+  const risk = highNorm * 0.72 + latNorm * 0.55;
+  if (risk < 0.28) return '#22c55e'; // green: sweet spot
+  if (risk < 0.58) return '#facc15'; // yellow: moderate wobble/spin
+  return '#ef4444'; // red: high/edge topple risk
+}
+
+/**
  * Computes an AI Chapayev shot aiming from the cleanest unused pawn toward the King's current spot.
  */
 export function computeAIShot(pawns, king, rng = Math.random) {
@@ -371,17 +473,22 @@ export function computeAIShot(pawns, king, rng = Math.random) {
   const dz = king.z - chosen.z;
   const dist = Math.hypot(dx, dz);
   const baseAngle = Math.atan2(dz, dx);
-  // Fair human-like angular variance & power (~55-65% knock-off rate instead of robotic 100%)
-  const spread = (rng() - 0.5) * 0.42;
+  // Fair human-like angular variance, power & touch-point precision
+  const spread = (rng() - 0.5) * 0.36;
   const angle = baseAngle + spread;
-  const power = Math.min(23.5, Math.max(11.0, dist * FRICTION_SLIDE + 4.8 + (rng() - 0.42) * 5.5));
-  const spin = (rng() - 0.5) * 8.0;
+  const power = Math.min(21.5, Math.max(12.5, dist * FRICTION_SLIDE + 5.6 + (rng() - 0.45) * 4.2));
+  const hitY = 0.12 + rng() * 0.24;
+  const hitOffsetX = (rng() - 0.5) * 0.14;
+  const hitOffsetZ = 0;
 
   return {
     pawnIndex: chosen.idx,
     vx: Math.cos(angle) * power,
     vz: Math.sin(angle) * power,
-    spin,
+    spin: 0,
+    hitY,
+    hitOffsetX,
+    hitOffsetZ,
   };
 }
 
@@ -396,15 +503,13 @@ export function simulateShotHeadless({
   vx = 0,
   vz = -18,
   spin = 0,
+  hitY = DEFAULT_HIT_Y,
+  hitOffsetX = 0,
+  hitOffsetZ = 0,
   extraPawns = [],
 } = {}) {
   const pawn = createBody({ idx: 0, kind: 'pawn', x: pawnX, z: pawnZ });
-  pawn.vx = vx;
-  pawn.vz = vz;
-  pawn.vy = Math.min(2.2, Math.hypot(vx, vz) * 0.09);
-  pawn.omegaY = spin;
-  pawn.tiltDir = Math.atan2(vx, vz);
-  pawn.tiltVel = Math.hypot(vx, vz) * 0.25;
+  applyFlickImpulse(pawn, vx, vz, { hitY, hitOffsetX, hitOffsetZ, spin });
   pawn.used = true;
 
   const king = createBody({ idx: 99, kind: 'king', x: kingX, z: kingZ });
@@ -475,7 +580,9 @@ export class Penalty3D {
 
     this.dragging = false;
     this.dragPawn = null;
-    this.dragGrabOffsetX = 0;
+    this.dragHitY = DEFAULT_HIT_Y;
+    this.dragHitOffsetX = 0;
+    this.dragHitOffsetZ = 0;
     this.dragStartWorld = new THREE.Vector3();
     this.dragCurrentWorld = new THREE.Vector3();
     this.aimVec = new THREE.Vector2(0, 0);
@@ -630,7 +737,20 @@ export class Penalty3D {
     this.aimRing = new THREE.Mesh(ringGeo, ringMat);
     this.aimRing.position.y = 0.04;
     this.aimGroup.add(this.aimRing);
+
+    this.hitMarker = new THREE.Mesh(
+      new THREE.SphereGeometry(0.065, 12, 12),
+      new THREE.MeshBasicMaterial({ color: '#22c55e' })
+    );
+    this.aimGroup.add(this.hitMarker);
     this.scene.add(this.aimGroup);
+
+    this.hoverMarker = new THREE.Mesh(
+      new THREE.SphereGeometry(0.055, 10, 10),
+      new THREE.MeshBasicMaterial({ color: '#22c55e', transparent: true, opacity: 0.78 })
+    );
+    this.hoverMarker.visible = false;
+    this.scene.add(this.hoverMarker);
 
     // Raycaster for pointer interaction
     this.raycaster = new THREE.Raycaster();
@@ -747,7 +867,7 @@ export class Penalty3D {
     readyRing.position.y = 0.03;
     outerGroup.add(readyRing);
 
-    return { outerGroup, tiltGroup, rollGroup, readyRing, bodyMat: mat };
+    return { outerGroup, tiltGroup, rollGroup, readyRing, bodyMat: mat, bodyMesh: body };
   }
 
   initFallback2D(width, height) {
@@ -804,6 +924,7 @@ export class Penalty3D {
       for (const pt of this.particles) this.scene.remove(pt.mesh);
       this.particles = [];
       this.aimGroup.visible = false;
+      if (this.hoverMarker) this.hoverMarker.visible = false;
     }
 
     this.pawns = [];
@@ -890,6 +1011,7 @@ export class Penalty3D {
       this.dragging = false;
       this.dragPawn = null;
       if (this.aimGroup) this.aimGroup.visible = false;
+      if (this.hoverMarker) this.hoverMarker.visible = false;
     }
     for (const p of this.pawns) this.syncBodyVisual(p);
   }
@@ -898,24 +1020,23 @@ export class Penalty3D {
     return this.pawns.find((p) => !p.used && !p.offBoard) || null;
   }
 
-  firePawn(pawnIndex, vx, vz, { isRemote = false, spin = 0 } = {}) {
+  firePawn(pawnIndex, vx, vz, {
+    isRemote = false,
+    spin = 0,
+    hitY = DEFAULT_HIT_Y,
+    hitOffsetX = 0,
+    hitOffsetZ = 0,
+  } = {}) {
     const pawn = this.pawns[pawnIndex];
     if (!pawn || pawn.used || this.phase === 'sliding') return false;
 
     const speed = Math.hypot(vx, vz);
     if (speed < 1.2) return false;
-    const scale = speed > MAX_FLICK_SPEED ? MAX_FLICK_SPEED / speed : 1;
 
     // Stand unused pawn upright right before flicking if it was nudged over by a previous shot
     this.standUpUnusedPawn(pawn);
 
-    pawn.vx = vx * scale;
-    pawn.vz = vz * scale;
-    const finalSpeed = Math.hypot(pawn.vx, pawn.vz);
-    pawn.vy = Math.min(2.2, finalSpeed * 0.09);
-    pawn.omegaY = spin;
-    pawn.tiltDir = Math.atan2(pawn.vx, pawn.vz);
-    pawn.tiltVel = finalSpeed * 0.25;
+    const applied = applyFlickImpulse(pawn, vx, vz, { hitY, hitOffsetX, hitOffsetZ, spin });
     pawn.used = true;
 
     this.activeShotPawnIdx = pawnIndex;
@@ -926,18 +1047,28 @@ export class Penalty3D {
     this.replayRemote = isRemote;
     this.canShoot = false;
     if (this.aimGroup) this.aimGroup.visible = false;
+    if (this.hoverMarker) this.hoverMarker.visible = false;
     playClack(0.9);
     this.syncBodyVisual(pawn);
 
+    // Relay raw pre-attenuation velocity + exact touch point so remote peer does not double-apply linFactor/deflect
     if (!isRemote && this.callbacks.onShotLaunch) {
-      this.callbacks.onShotLaunch({ pawnIndex, vx: pawn.vx, vz: pawn.vz, spin });
+      this.callbacks.onShotLaunch({
+        pawnIndex,
+        vx: applied.rawVx,
+        vz: applied.rawVz,
+        spin,
+        hitY: applied.hitY,
+        hitOffsetX: applied.hitOffsetX,
+        hitOffsetZ: applied.hitOffsetZ,
+      });
     }
     return true;
   }
 
   /**
    * AI aims at the King's current board position with enough power to knock it off
-   * and fair human-like angular variance.
+   * and fair human-like angular variance & touch-point precision.
    */
   scheduleAIShot() {
     if (this.disposed) return;
@@ -950,7 +1081,13 @@ export class Penalty3D {
 
     setTimeout(() => {
       if (this.disposed || this.phase !== 'idle') return;
-      this.firePawn(shot.pawnIndex, shot.vx, shot.vz, { isRemote: false, spin: shot.spin });
+      this.firePawn(shot.pawnIndex, shot.vx, shot.vz, {
+        isRemote: false,
+        spin: shot.spin,
+        hitY: shot.hitY,
+        hitOffsetX: shot.hitOffsetX,
+        hitOffsetZ: shot.hitOffsetZ,
+      });
     }, 950);
   }
 
@@ -1118,13 +1255,30 @@ export class Penalty3D {
     }
 
     if (this.dragging && this.dragPawn) {
-      const a = toPx(this.dragPawn.x, this.dragPawn.z);
-      const b = toPx(this.dragPawn.x + this.aimVec.x * 0.28, this.dragPawn.z + this.aimVec.y * 0.28);
+      const startX = this.dragPawn.x + this.dragHitOffsetX;
+      const startZ = this.dragPawn.z + this.dragHitOffsetZ;
+      const a = toPx(startX, startZ);
+      const b = toPx(startX + this.aimVec.x * 0.28, startZ + this.aimVec.y * 0.28);
+      const dotColor = getStrikeQualityColor(
+        this.dragHitY,
+        this.dragHitOffsetX,
+        this.dragHitOffsetZ,
+        this.aimVec.x,
+        this.aimVec.y
+      );
       ctx.beginPath();
       ctx.moveTo(a.px, a.py);
       ctx.lineTo(b.px, b.py);
       ctx.strokeStyle = '#facc15';
       ctx.lineWidth = 4;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(a.px, a.py, 5, 0, Math.PI * 2);
+      ctx.fillStyle = dotColor;
+      ctx.fill();
+      ctx.strokeStyle = '#111';
+      ctx.lineWidth = 1.5;
       ctx.stroke();
     }
   }
@@ -1174,34 +1328,159 @@ export class Penalty3D {
     return hit;
   }
 
-  onPointerDown = (e) => {
-    if (!this.canShoot || this.phase !== 'idle') return;
-    const pt = this.getBoardPoint(e.clientX, e.clientY);
+  samplePawnStrikePoint(clientX, clientY, allowFallback = true) {
+    const unused = this.pawns.filter((p) => !p.used && !p.offBoard);
+    if (unused.length === 0) return null;
+
+    const clampOffsets = (rawX, rawZ) => {
+      let ox = rawX;
+      let oz = rawZ;
+      const mag = Math.hypot(ox, oz);
+      if (mag > PAWN_RADIUS) {
+        ox = (ox / mag) * PAWN_RADIUS;
+        oz = (oz / mag) * PAWN_RADIUS;
+      }
+      return { ox, oz };
+    };
+
+    if (this.useFallback2D) {
+      if (!allowFallback) return null;
+      const pt = this.getBoardPoint(clientX, clientY);
+      let nearest = null;
+      let bestDist = 1.20;
+      for (const p of unused) {
+        const d = Math.hypot(p.x - pt.x, p.z - pt.z);
+        if (d < bestDist) {
+          bestDist = d;
+          nearest = p;
+        }
+      }
+      if (!nearest) return null;
+      const hitY = Math.max(0.05, Math.min(PAWN_HEIGHT, 0.25 + (nearest.z - pt.z) * 1.1));
+      const hitOffsetX = Math.max(-PAWN_RADIUS, Math.min(PAWN_RADIUS, pt.x - nearest.x));
+      return { pawn: nearest, hitY, hitOffsetX, hitOffsetZ: 0, directHit: false };
+    }
+
+    const rect = this.container.getBoundingClientRect();
+    const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(new THREE.Vector2(nx, ny), this.camera);
+
+    const meshes = unused.map((p) => p.bodyMesh).filter(Boolean);
+    if (meshes.length > 0) {
+      const hits = this.raycaster.intersectObjects(meshes, false);
+      if (hits.length > 0) {
+        const first = hits[0];
+        const pawn = unused.find((p) => p.bodyMesh === first.object);
+        if (pawn) {
+          const hitY = Math.max(0.04, Math.min(PAWN_HEIGHT, first.point.y - pawn.y));
+          const { ox, oz } = clampOffsets(first.point.x - pawn.x, first.point.z - pawn.z);
+          return { pawn, hitY, hitOffsetX: ox, hitOffsetZ: oz, directHit: true };
+        }
+      }
+    }
+
+    if (!allowFallback) return null;
+
+    const pt = new THREE.Vector3();
+    this.raycaster.ray.intersectPlane(this.floorPlane, pt);
     let nearest = null;
     let bestDist = 1.20;
-    for (const p of this.pawns) {
-      if (p.used || p.offBoard) continue;
+    for (const p of unused) {
       const d = Math.hypot(p.x - pt.x, p.z - pt.z);
       if (d < bestDist) {
         bestDist = d;
         nearest = p;
       }
     }
-    if (!nearest) return;
+    if (!nearest) return null;
 
-    this.standUpUnusedPawn(nearest);
+    // Intersect camera ray with vertical camera-facing plane through the pawn center
+    const vPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(
+      new THREE.Vector3(0, 0, 1),
+      new THREE.Vector3(nearest.x, 0, nearest.z)
+    );
+    const vHit = new THREE.Vector3();
+    if (this.raycaster.ray.intersectPlane(vPlane, vHit)) {
+      const hitY = Math.max(0.04, Math.min(PAWN_HEIGHT, vHit.y - nearest.y));
+      const { ox, oz } = clampOffsets(vHit.x - nearest.x, vHit.z - nearest.z);
+      return { pawn: nearest, hitY, hitOffsetX: ox, hitOffsetZ: oz, directHit: false };
+    }
+
+    return { pawn: nearest, hitY: DEFAULT_HIT_Y, hitOffsetX: 0, hitOffsetZ: 0, directHit: false };
+  }
+
+  onPointerDown = (e) => {
+    if (!this.canShoot || this.phase !== 'idle') return;
+    const sample = this.samplePawnStrikePoint(e.clientX, e.clientY, true);
+    if (!sample) return;
+    const nearest = sample.pawn;
+
+    if (nearest.toppled || nearest.offBoard) {
+      this.standUpUnusedPawn(nearest);
+    }
     this.dragging = true;
     this.dragPawn = nearest;
-    this.dragGrabOffsetX = Math.max(-0.35, Math.min(0.35, pt.x - nearest.x));
+    this.dragHitY = sample.hitY;
+    this.dragHitOffsetX = sample.hitOffsetX;
+    this.dragHitOffsetZ = sample.hitOffsetZ;
+    const pt = this.getBoardPoint(e.clientX, e.clientY);
     this.dragStartWorld.copy(pt);
     this.dragCurrentWorld.copy(pt);
     this.aimVec.set(0, -1);
     this.aimSpin = 0;
+
+    if (!this.useFallback2D) {
+      if (this.hoverMarker) this.hoverMarker.visible = false;
+      if (this.aimGroup && this.hitMarker) {
+        this.aimGroup.visible = true;
+        this.aimRing.position.set(nearest.x, 0.05, nearest.z);
+        this.hitMarker.position.set(
+          nearest.x + this.dragHitOffsetX,
+          Math.max(0.06, this.dragHitY),
+          nearest.z + this.dragHitOffsetZ
+        );
+        this.hitMarker.material.color.set(
+          getStrikeQualityColor(this.dragHitY, this.dragHitOffsetX, this.dragHitOffsetZ, 0, -1)
+        );
+        const sx = nearest.x + this.dragHitOffsetX;
+        const sy = Math.max(0.08, this.dragHitY);
+        const sz = nearest.z + this.dragHitOffsetZ;
+        const posAttr = this.aimLine.geometry.getAttribute('position');
+        posAttr.setXYZ(0, sx, sy, sz);
+        posAttr.setXYZ(1, sx, sy, sz);
+        posAttr.needsUpdate = true;
+        this.aimTip.visible = false;
+      }
+    }
     e.preventDefault();
   };
 
   onPointerMove = (e) => {
-    if (!this.dragging || !this.dragPawn) return;
+    if (!this.dragging || !this.dragPawn) {
+      if (!this.useFallback2D && this.hoverMarker) {
+        if (this.canShoot && this.phase === 'idle') {
+          const hover = this.samplePawnStrikePoint(e.clientX, e.clientY, false);
+          if (hover) {
+            this.hoverMarker.visible = true;
+            this.hoverMarker.position.set(
+              hover.pawn.x + hover.hitOffsetX,
+              Math.max(0.06, hover.hitY),
+              hover.pawn.z + hover.hitOffsetZ
+            );
+            this.hoverMarker.material.color.set(
+              getStrikeQualityColor(hover.hitY, hover.hitOffsetX, hover.hitOffsetZ, 0, -1)
+            );
+          } else {
+            this.hoverMarker.visible = false;
+          }
+        } else {
+          this.hoverMarker.visible = false;
+        }
+      }
+      return;
+    }
+
     const pt = this.getBoardPoint(e.clientX, e.clientY);
     this.dragCurrentWorld.copy(pt);
 
@@ -1217,9 +1496,17 @@ export class Penalty3D {
     const power = clampedLen * 6.8;
     if (len > 0.05) {
       this.aimVec.set((dx / len) * power, (dz / len) * power);
-      // Slight English spin based on grab offset & flick strength
-      this.aimSpin = -this.dragGrabOffsetX * power * 0.45;
-      this.updateAimVisual(this.dragPawn.x, this.dragPawn.z, dx / len, dz / len, clampedLen);
+      this.aimSpin = 0;
+      this.updateAimVisual(
+        this.dragPawn.x,
+        this.dragPawn.z,
+        dx / len,
+        dz / len,
+        clampedLen,
+        this.dragHitY,
+        this.dragHitOffsetX,
+        this.dragHitOffsetZ
+      );
     }
     e.preventDefault();
   };
@@ -1228,28 +1515,50 @@ export class Penalty3D {
     if (!this.dragging || !this.dragPawn) return;
     const vx = this.aimVec.x;
     const vz = this.aimVec.y;
-    const spin = this.aimSpin;
     const pawnIdx = this.dragPawn.idx;
+    const hitY = this.dragHitY;
+    const hitOffsetX = this.dragHitOffsetX;
+    const hitOffsetZ = this.dragHitOffsetZ;
     this.dragging = false;
     this.dragPawn = null;
     if (this.aimGroup) this.aimGroup.visible = false;
+    if (this.aimTip) this.aimTip.visible = true;
 
     if (Math.hypot(vx, vz) > 2.2 && vz < -0.5) {
-      this.firePawn(pawnIdx, vx, vz, { isRemote: false, spin });
+      this.firePawn(pawnIdx, vx, vz, {
+        isRemote: false,
+        spin: 0,
+        hitY,
+        hitOffsetX,
+        hitOffsetZ,
+      });
     }
   };
 
-  updateAimVisual(x, z, dirX, dirZ, len) {
+  updateAimVisual(x, z, dirX, dirZ, len, hitY = DEFAULT_HIT_Y, hitOffsetX = 0, hitOffsetZ = 0) {
     if (this.useFallback2D || !this.aimGroup) return;
     this.aimGroup.visible = true;
     const visLen = Math.max(0.95, len * 1.45);
     this.aimRing.position.set(x, 0.05, z);
+
+    const sx = x + hitOffsetX;
+    const sy = Math.max(0.08, hitY);
+    const sz = z + hitOffsetZ;
+
+    if (this.hitMarker) {
+      this.hitMarker.position.set(sx, Math.max(0.06, hitY), sz);
+      this.hitMarker.material.color.set(
+        getStrikeQualityColor(hitY, hitOffsetX, hitOffsetZ, dirX, dirZ)
+      );
+    }
+
     const posAttr = this.aimLine.geometry.getAttribute('position');
-    posAttr.setXYZ(0, x, 0.08, z);
-    posAttr.setXYZ(1, x + dirX * visLen, 0.08, z + dirZ * visLen);
+    posAttr.setXYZ(0, sx, sy, sz);
+    posAttr.setXYZ(1, sx + dirX * visLen, Math.max(0.10, sy * 0.65), sz + dirZ * visLen);
     posAttr.needsUpdate = true;
 
-    this.aimTip.position.set(x + dirX * (visLen + 0.15), 0.14, z + dirZ * (visLen + 0.15));
+    this.aimTip.visible = true;
+    this.aimTip.position.set(sx + dirX * (visLen + 0.15), Math.max(0.14, sy * 0.65), sz + dirZ * (visLen + 0.15));
     this.aimTip.rotation.y = Math.atan2(-dirX, -dirZ);
   }
 

@@ -71,7 +71,7 @@ The penalty mini-game triggers in two scenarios:
 - Played on a 3D Three.js chessboard over a wooden tabletop with **240 Hz fixed-timestep physics**: pieces can hop, bounce, wobble when grazed, spin, topple onto their sides, roll along their tapered profiles, and tumble off the board edge onto the table below.
 - You get **5 pawns** lined up on your first row and **5 shots**; the opponent's **King** spawns randomly on the opposite first row.
 - **Fired pawns stay on the board** as obstacles for subsequent shots, but **each pawn can only be flicked once**.
-- Drag/flick an unused pawn (touch or mouse) with a live aiming arrow to **knock down (topple) or knock off the board** the opponent's King.
+- Drag/flick an unused pawn (touch or mouse) with a live aiming arrow to **knock down (topple) or knock off the board** the opponent's King. **Force is applied at the exact 3D spot where you touch the pawn**: hit **low & centered** for a clean slide, whereas striking high, off-center, or carelessly hard imparts tipping torque, spin, and deflection so the pawn topples and rolls short or off-line.
 - **Only the King respawns**, and **only when knocked down or off the board** (awarding **+1 point**). If a shot misses or only nudges the King while it stays standing on the board, no point is scored and the King remains at its new spot.
 - Each player shoots all 5 pawns sequentially (against AI with calibrated distance power and fair human-like randomness). Higher score wins; ties enter **sudden-death overtime** (1 extra pawn each per round until one player scores and the other misses).
 

@@ -488,6 +488,9 @@ wss.on('connection', (ws) => {
         vx: Number(msg.vx) || 0,
         vz: Number(msg.vz) || 0,
         spin: Number(msg.spin) || 0,
+        hitY: Number.isFinite(Number(msg.hitY)) ? Number(msg.hitY) : 0.2,
+        hitOffsetX: Number.isFinite(Number(msg.hitOffsetX)) ? Number(msg.hitOffsetX) : 0,
+        hitOffsetZ: Number.isFinite(Number(msg.hitOffsetZ)) ? Number(msg.hitOffsetZ) : 0,
         kingX: pen.kingX,
         kingZ: pen.kingZ ?? -3.2,
       });

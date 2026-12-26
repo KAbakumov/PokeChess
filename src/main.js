@@ -470,6 +470,9 @@ function handleWsMessage(msg) {
       app.penaltyController.firePawn(msg.pawnIndex, msg.vx, msg.vz, {
         isRemote: true,
         spin: Number(msg.spin) || 0,
+        hitY: Number.isFinite(Number(msg.hitY)) ? Number(msg.hitY) : undefined,
+        hitOffsetX: Number.isFinite(Number(msg.hitOffsetX)) ? Number(msg.hitOffsetX) : 0,
+        hitOffsetZ: Number.isFinite(Number(msg.hitOffsetZ)) ? Number(msg.hitOffsetZ) : 0,
       });
     }
     return;
