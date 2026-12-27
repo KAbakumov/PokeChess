@@ -82,8 +82,7 @@ Matches end with **Checkmate**, resignation, or a **Penalty Series** settlement.
 
 ## Game Modes
 
-- **Single Player vs AI** — Play against the Pokémon-aware AI (`Standard` and `Master` difficulty levels). Both sides see smooth animated piece moves, skills, and lifelines (the AI uses **Call a Friend**, **50:50**, **Contest Move**, and all 5 Pokémon abilities).
-- **Watch AI vs AI** — Spectate two Pokémon-aware AIs battling each other with **smooth move animations**, a calm configurable move delay (`1.5s`, `2.5s`, `4.0s`), Pause/Resume, Step Next Move, live lifeline indicators, and automatic deadlock/contest 3D Penalty shootouts.
+- **Single Player vs AI** — Play against the Pokémon-aware AI (`Standard` and `Master` difficulty levels).
 - **Play with a Friend (Online Multiplayer)** — Create a private room and share the generated `/?room=CODE` link. Synced over WebSockets with **no time limit** and signed snapshot persistence for seamless reconnects.
 - **Interactive Tutorial** — A 6-stage hands-on walkthrough covering Pokémon deployment, HP & chain lightning, Charmander L-shape fire, mud & Graveler push, lifelines, and 3D Penalty.
 - **3D Penalty Practice** — Jump straight into the Chapayev physics shootout anytime.
@@ -123,16 +122,16 @@ npm start
 ├── vite.config.js              # Vite bundler & dev proxy configuration
 ├── public/assets/              # Bespoke illustrated artwork for the 5 Pokémon cards
 ├── src/
-│   ├── main.js                 # UI controller, move animations, AI vs AI, VFX, rooms & modals
+│   ├── main.js                 # UI controller, VFX, room links, modals & game flow
 │   ├── assets/piecesSvg.js     # Inline SVG chess pieces, Pokémon tokens & lifeline icons
 │   ├── audio/sfx.js            # Web Audio API sound effects synthesizer
 │   ├── engine/
 │   │   ├── gameEngine.js       # Isomorphic rules engine (HP, mud, push, lifelines, contest)
-│   │   ├── aiEngine.js         # Depth-10+ Alpha-Beta/PVS AI + lifeline decision engine
+│   │   ├── aiEngine.js         # Depth-10+ Alpha-Beta/PVS AI with Zobrist TT & LMR
 │   │   └── aiWorker.js         # Web Worker wrapper for non-blocking AI search
 │   ├── i18n/translations.js    # Complete English & Russian dictionary + cookie persistence
 │   ├── penalty/penalty3d.js    # Three.js 3D Chapayev physics mini-game (+ 2D fallback)
-│   ├── styles/index.css        # Responsive tabletop theme, piece animations & spectator UI
+│   ├── styles/index.css        # Responsive tabletop theme & board/card/VFX styling
 │   └── tutorial/
 │       └── tutorialController.js # 6-stage interactive playable tutorial
 └── tests/                      # Comprehensive node:test edge-case suite
@@ -141,6 +140,5 @@ npm start
     ├── pokemon-interactions.test.js # Pairwise cross-interaction matrix across all skills
     ├── lifelines-freeze.test.js# 50:50 freeze/unfreeze, Contest Move, settlement edge cases
     ├── penalty-physics.test.js # 3D Chapayev physics, persistent pawns, King knock-off & AI
-    ├── ai-search.test.js       # Tactical chain awareness, freeze handling & Depth-10+ search
-    └── ai-lifelines-skills.test.js # AI usage of all 3 lifelines & all 5 Pokémon skills + AI vs AI
+    └── ai-search.test.js       # Tactical chain awareness, freeze handling & Depth-10+ search
 ```
