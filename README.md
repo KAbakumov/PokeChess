@@ -134,6 +134,9 @@ npm install
 # Run automated rule & Depth-10 AI tests
 npm test
 
+# Run Playwright 2-browser multiplayer E2E test suite
+npm run test:e2e
+
 # Start Vite dev server (proxies /ws and /api to port 8080)
 npm run dev
 
@@ -180,5 +183,6 @@ npm start
     ├── penalty-physics.test.js # 3D Chapayev physics, persistent pawns, King knock-off & AI
     ├── ai-search.test.js       # Tactical chain awareness, freeze handling & Depth-10+ search
     ├── ai-lifelines-skills.test.js # Decoupled AI, 50:50/Contest, all 5 Pokémon skills & settlement
-    └── ai-regressions.test.js  # Stall, hardMaxTimeMs, worker, contest, 16-ply AIvAI & anim regressions
+    ├── ai-regressions.test.js  # Stall, hardMaxTimeMs, worker, contest, 16-ply AIvAI & anim regressions
+    └── e2e/multiplayer.e2e.mjs   # Playwright 2-browser multiplayer E2E suite (moves, Pokémon, lifelines, checkmate)
 ```

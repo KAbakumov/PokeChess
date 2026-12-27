@@ -12,6 +12,7 @@ import {
   getLegalMovesForSquare,
   isKingInCheck,
   resolveContestResult,
+  serializeStatePublic,
 } from '../src/engine/gameEngine.js';
 
 function blankState(turn = 'w') {
@@ -159,5 +160,36 @@ describe('50:50 Freeze, Contest Move & Penalty Settlement Lifelines', () => {
 
     full.status = 'checkmate';
     assert.equal(canOfferPenaltySettlement(full), false);
+  });
+
+  it('preserves Contest Move eligibility across serializeStatePublic for multiplayer clients', () => {
+    const start = createInitialState();
+    assert.equal(canContestLastMove(serializeStatePublic(start), 'w'), false);
+
+    // After a normal move, opponent client must see Contest Move enabled despite stripped snapshot
+    const m1 = commitMove(start, { kind: 'move', from: { r: 6, c: 4 }, to: { r: 4, c: 4 }, doublePush: true });
+    assert.equal(m1.ok, true);
+    const pub1 = serializeStatePublic(m1.state);
+    assert.equal(pub1.preLastMoveSnapshot, null);
+    assert.equal(pub1.history.length, 1);
+    assert.equal(pub1.canContest, true);
+    assert.equal(canContestLastMove(pub1, 'b'), true);
+    assert.equal(canContestLastMove(pub1, 'w'), false);
+
+    // After spent contest lifeline, client sees Contest Move disabled
+    const spent = { ...m1.state, lifelines: { ...m1.state.lifelines, b: { ...m1.state.lifelines.b, contest: true } } };
+    assert.equal(canContestLastMove(serializeStatePublic(spent), 'b'), false);
+
+    // After Fool's Mate checkmate, mated player client must see Contest Move enabled
+    let s = createInitialState();
+    s = commitMove(s, { kind: 'move', from: { r: 6, c: 5 }, to: { r: 5, c: 5 } }).state;
+    s = commitMove(s, { kind: 'move', from: { r: 1, c: 4 }, to: { r: 3, c: 4 }, doublePush: true }).state;
+    s = commitMove(s, { kind: 'move', from: { r: 6, c: 6 }, to: { r: 4, c: 6 }, doublePush: true }).state;
+    s = commitMove(s, { kind: 'move', from: { r: 0, c: 3 }, to: { r: 4, c: 7 } }).state;
+    assert.equal(s.status, 'checkmate');
+    const pubMate = serializeStatePublic(s);
+    assert.equal(pubMate.canContest, true);
+    assert.equal(canContestLastMove(pubMate, 'w'), true);
+    assert.equal(canContestLastMove(pubMate, 'b'), false);
   });
 });

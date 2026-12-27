@@ -985,7 +985,8 @@ export function applyFiftyFifty(state, color, rng = Math.random) {
 }
 
 export function canContestLastMove(state, challengerColor) {
-  if (!state.preLastMoveSnapshot || !state.lastMove || !state.pendingContestOffer) return false;
+  const hasPreSnapshot = Boolean(state.preLastMoveSnapshot || state.canContest);
+  if (!hasPreSnapshot || !state.lastMove || !state.pendingContestOffer) return false;
   if (state.lifelines[challengerColor].contest) return false;
   // Challenger must be the side whose turn it just became (or who was just checkmated/stalemated)
   if (state.turn !== challengerColor) return false;
@@ -1088,6 +1089,7 @@ export function formatMoveShort(state, move) {
 export function serializeStatePublic(state) {
   const pub = cloneState(state, false);
   pub.preLastMoveSnapshot = null; // keep payload light
+  pub.history = Array.isArray(state.history) ? state.history.map((h) => ({ ...h })) : [];
   pub.canContest = Boolean(state.preLastMoveSnapshot && state.pendingContestOffer);
   return pub;
 }

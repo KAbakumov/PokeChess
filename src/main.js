@@ -148,6 +148,8 @@ const app = {
 
   // Multiplayer WebSocket
   ws: null,
+  wsQueue: [],
+  wsReconnectTimer: null,
   roomCode: null,
   playerToken: null,
   presence: { w: false, b: false, wJoined: false, bJoined: false },
@@ -659,9 +661,15 @@ function advanceTutorial() {
 
 /* ---------- Multiplayer WebSocket ---------- */
 function disconnectWs() {
+  if (app.wsReconnectTimer) {
+    clearTimeout(app.wsReconnectTimer);
+    app.wsReconnectTimer = null;
+  }
+  app.wsQueue = [];
   if (app.ws) {
-    try { app.ws.close(); } catch {}
+    const oldWs = app.ws;
     app.ws = null;
+    try { oldWs.close(); } catch {}
   }
   app.roomCode = null;
   app.playerToken = null;
@@ -669,28 +677,72 @@ function disconnectWs() {
   app.penaltyOffer = null;
 }
 
+function flushWsQueue() {
+  if (!app.ws || app.ws.readyState !== WebSocket.OPEN) return;
+  while (app.wsQueue.length > 0) {
+    const item = app.wsQueue.shift();
+    try { app.ws.send(JSON.stringify(item)); } catch {}
+  }
+}
+
+function sendWs(payload) {
+  if (app.ws && app.ws.readyState === WebSocket.OPEN) {
+    app.ws.send(JSON.stringify(payload));
+    return true;
+  }
+  if (app.mode === 'multiplayer' && app.roomCode) {
+    app.wsQueue.push(payload);
+    if (!app.ws || app.ws.readyState === WebSocket.CLOSED || app.ws.readyState === WebSocket.CLOSING) {
+      joinOnlineRoom(app.roomCode);
+    }
+    return true;
+  }
+  return false;
+}
+
 function connectWs(onOpen) {
   if (app.ws && app.ws.readyState === WebSocket.OPEN) {
     onOpen();
+    flushWsQueue();
     return;
   }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
   app.ws = ws;
-  ws.onopen = onOpen;
+  ws.onopen = () => {
+    if (app.ws !== ws) return;
+    if (app.wsReconnectTimer) {
+      clearTimeout(app.wsReconnectTimer);
+      app.wsReconnectTimer = null;
+    }
+    onOpen();
+    flushWsQueue();
+  };
   ws.onmessage = (ev) => {
+    if (app.ws !== ws) return;
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     handleWsMessage(msg);
   };
   ws.onclose = () => {
-    // Silent auto-reconnect hint for active multiplayer game
+    if (app.ws === ws && app.mode === 'multiplayer' && app.roomCode) {
+      app.ws = null;
+      if (!app.wsReconnectTimer) {
+        app.wsReconnectTimer = setTimeout(() => {
+          app.wsReconnectTimer = null;
+          if (app.mode === 'multiplayer' && app.roomCode && !app.ws) {
+            joinOnlineRoom(app.roomCode);
+          }
+        }, 1500);
+      }
+    }
   };
 }
 
 function createOnlineRoom() {
   cancelPendingAI();
   clearMoveAnimation();
+  app.wsQueue = [];
   connectWs(() => {
     app.mode = 'multiplayer';
     app.ws.send(JSON.stringify({ type: 'create_room' }));
@@ -746,10 +798,34 @@ function handleWsMessage(msg) {
         localStorage.setItem(`pokechess_snap_${msg.roomCode}`, JSON.stringify(msg.snapshot));
       }
     } catch {}
-    if (msg.penalty && msg.penalty.active) {
+    if (msg.penalty && (msg.penalty.active || msg.penalty.phase === 'done')) {
       syncRemotePenalty(msg.penalty);
-    } else if (app.penaltyOpen && app.penaltySession?.mode === 'multiplayer' && !msg.penalty) {
+      return;
+    }
+    if (app.penaltyOpen && app.penaltySession?.mode === 'multiplayer' && !msg.penalty) {
       closePenaltyModal();
+      return;
+    }
+    if (app.penaltyOpen) {
+      renderPenaltyHud();
+      return;
+    }
+    // Recompute active selection legality (e.g., after 50:50 freezes a checking enemy piece)
+    if (app.selectedSquare) {
+      const selPiece = app.state.board[app.selectedSquare.r]?.[app.selectedSquare.c];
+      if (selPiece && selPiece.color === app.localColor && !selPiece.frozenTurns && app.state.turn === app.localColor) {
+        app.legalMovesForSelection = getLegalMovesForSquare(app.state, app.selectedSquare.r, app.selectedSquare.c);
+      } else {
+        app.selectedSquare = null;
+        app.legalMovesForSelection = [];
+      }
+    } else if (app.selectedCard) {
+      if (app.state.turn === app.localColor && app.state.hands[app.localColor]?.includes(app.selectedCard)) {
+        app.legalMovesForSelection = getLegalDeployMovesForCard(app.state, app.selectedCard);
+      } else {
+        app.selectedCard = null;
+        app.legalMovesForSelection = [];
+      }
     }
     render();
     return;
@@ -763,6 +839,7 @@ function handleWsMessage(msg) {
     app.pushPhase = null;
     app.legalMovesForSelection = [];
     app.aiSuggestion = null;
+    app.statusNotice = null;
     render();
     return;
   }
@@ -770,7 +847,9 @@ function handleWsMessage(msg) {
   if (msg.type === 'lifeline_event') {
     if (msg.lifeline === 'fiftyFifty') {
       playFreeze();
-      showToast(app.t('fiftyFiftyDone', { count: msg.frozenSquares?.length || 0 }), 3500);
+      const text = app.t('fiftyFiftyDone', { count: msg.frozenSquares?.length || 0 });
+      showToast(text, 3500);
+      app.statusNotice = { text, tone: 'ice' };
     } else if (msg.lifeline === 'contest') {
       playGavel();
     }
@@ -778,11 +857,18 @@ function handleWsMessage(msg) {
   }
 
   if (msg.type === 'contest_resolved') {
+    app.selectedSquare = null;
+    app.selectedCard = null;
+    app.pushPhase = null;
+    app.legalMovesForSelection = [];
+    app.aiSuggestion = null;
     showToast(app.t(msg.challengerWon ? 'contestWon' : 'contestLost'), 3800);
     if (msg.challengerWon) {
       app.statusNotice = { text: app.t('bannedMoveNotice'), tone: 'normal' };
     }
-    render();
+    if (!app.penaltyOpen) {
+      render();
+    }
     return;
   }
 
@@ -809,11 +895,20 @@ function handleWsMessage(msg) {
   }
 
   if (msg.type === 'error') {
+    if (msg.code === 'LIFELINE_UNAVAILABLE' && app.advisorBusy) {
+      app.advisorBusy = false;
+      app.advisorProgress = null;
+      render();
+    }
     const map = {
       ROOM_NOT_FOUND: 'errorRoomNotFound',
       ROOM_FULL: 'errorRoomFull',
       ILLEGAL_MOVE: 'errorIllegal',
       NOT_YOUR_TURN: 'errorNotTurn',
+      LIFELINE_UNAVAILABLE: 'errorLifelineUnavailable',
+      CONTEST_UNAVAILABLE: 'errorContestUnavailable',
+      SETTLEMENT_UNAVAILABLE: 'errorSettlementUnavailable',
+      PENALTY_ACTIVE: 'errorPenaltyActive',
     };
     showToast(app.t(map[msg.code] || 'errorIllegal'));
   }
@@ -835,7 +930,7 @@ function activateLifeline(kind) {
   if (kind === 'callFriend') {
     if (app.state.turn !== color || app.advisorBusy) return;
     if (app.mode === 'multiplayer') {
-      app.ws?.send(JSON.stringify({ type: 'use_lifeline', lifeline: 'callFriend' }));
+      sendWs({ type: 'use_lifeline', lifeline: 'callFriend' });
     } else {
       app.state.lifelines[color].callFriend = true;
     }
@@ -854,7 +949,7 @@ function activateLifeline(kind) {
 
   if (kind === 'fiftyFifty') {
     if (app.mode === 'multiplayer') {
-      app.ws?.send(JSON.stringify({ type: 'use_lifeline', lifeline: 'fiftyFifty' }));
+      sendWs({ type: 'use_lifeline', lifeline: 'fiftyFifty' });
       return;
     }
     const res = applyFiftyFifty(app.state, color);
@@ -884,12 +979,12 @@ function activateLifeline(kind) {
 
   if (kind === 'contest') {
     if (!canContestLastMove(app.state, color)) {
-      showToast(app.t('errorIllegal'));
+      showToast(app.t('errorContestUnavailable'));
       return;
     }
     playGavel();
     if (app.mode === 'multiplayer') {
-      app.ws?.send(JSON.stringify({ type: 'use_lifeline', lifeline: 'contest' }));
+      sendWs({ type: 'use_lifeline', lifeline: 'contest' });
       return;
     }
     openLocalPenalty('contest', color, false);
@@ -940,10 +1035,15 @@ function syncRemotePenalty(pen) {
     batchKey,
   };
   if (!wasOpen) {
+    app.penaltyMessage = pen.currentShooter === app.localColor ? app.t('penalty.dragHint') : app.t('penalty.waitingShooter');
     render();
     mountPenalty3D();
+  } else if (pen.phase === 'done') {
+    app.penaltyController?.setInteractive(false);
+    renderPenaltyHud();
   } else if (prevBatch !== batchKey && app.penaltyController) {
     const count = pen.overtime ? 1 : 5;
+    app.penaltyMessage = pen.currentShooter === app.localColor ? app.t('penalty.dragHint') : app.t('penalty.waitingShooter');
     app.penaltyController.setupBatch({
       shooterColor: pen.currentShooter,
       pawnCount: count,
@@ -974,12 +1074,12 @@ function mountPenalty3D() {
   app.penaltyController = new Penalty3D(container, {
     onShotLaunch: (payload) => {
       if (s.mode === 'multiplayer') {
-        app.ws?.send(JSON.stringify({ type: 'penalty_shot_launch', ...payload }));
+        sendWs({ type: 'penalty_shot_launch', ...payload });
       }
     },
     onShotResult: (result) => {
       if (s.mode === 'multiplayer') {
-        app.ws?.send(JSON.stringify({ type: 'penalty_shot_result', ...result }));
+        sendWs({ type: 'penalty_shot_result', ...result });
       } else {
         advanceLocalPenalty(result);
       }
@@ -1234,7 +1334,7 @@ function handleSquareClick(r, c) {
 
 function sendOrApplyMove(move) {
   if (app.mode === 'multiplayer') {
-    app.ws?.send(JSON.stringify({ type: 'make_move', move }));
+    sendWs({ type: 'make_move', move });
     app.selectedSquare = null;
     app.selectedCard = null;
     app.pushPhase = null;
@@ -2014,6 +2114,11 @@ function renderLifelineModal() {
         <p style="font-size:0.93rem;color:var(--text-secondary);line-height:1.5;margin:0 0 18px;">
           ${escapeHtml(app.t(`lifelines.${k}.desc`))}
         </p>
+        ${!spent && !canUse ? `
+          <p style="font-size:0.82rem;color:var(--gold-soft);margin:-8px 0 14px;">
+            ${escapeHtml(app.t(k === 'contest' ? 'lifelineNeedContest' : 'lifelineNeedTurn'))}
+          </p>
+        ` : ''}
         <div style="display:flex;gap:10px;justify-content:flex-end;">
           <button class="secondary-btn" data-close-modal="lifeline">${escapeHtml(app.t('closeBtn'))}</button>
           <button id="btn-confirm-lifeline" class="primary-btn" ${canUse ? '' : 'disabled'}>
@@ -2328,16 +2433,16 @@ function bindDomEvents() {
   // Penalty settlement
   document.getElementById('btn-settle-penalty')?.addEventListener('click', () => {
     if (app.mode === 'multiplayer') {
-      app.ws?.send(JSON.stringify({ type: 'propose_penalty' }));
+      sendWs({ type: 'propose_penalty' });
     } else {
       openLocalPenalty('settlement', app.localColor, false);
     }
   });
   document.getElementById('btn-accept-penalty')?.addEventListener('click', () => {
-    app.ws?.send(JSON.stringify({ type: 'respond_penalty', accept: true }));
+    sendWs({ type: 'respond_penalty', accept: true });
   });
   document.getElementById('btn-decline-penalty')?.addEventListener('click', () => {
-    app.ws?.send(JSON.stringify({ type: 'respond_penalty', accept: false }));
+    sendWs({ type: 'respond_penalty', accept: false });
   });
 
   // Room invite copy
@@ -2363,7 +2468,7 @@ function bindDomEvents() {
   document.getElementById('btn-resign')?.addEventListener('click', () => {
     cancelPendingAI();
     if (app.mode === 'multiplayer') {
-      app.ws?.send(JSON.stringify({ type: 'resign' }));
+      sendWs({ type: 'resign' });
     } else {
       app.state.status = 'resigned';
       app.state.winner = oppositeColor(app.localColor);
@@ -2376,7 +2481,7 @@ function bindDomEvents() {
     else startSoloGame();
   });
   document.getElementById('btn-rematch')?.addEventListener('click', () => {
-    app.ws?.send(JSON.stringify({ type: 'rematch' }));
+    sendWs({ type: 'rematch' });
   });
 
   // Tutorial nav
