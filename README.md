@@ -82,10 +82,42 @@ Matches end with **Checkmate**, resignation, or a **Penalty Series** settlement.
 
 ## Game Modes
 
-- **Single Player vs AI** — Play against the Pokémon-aware AI (`Standard` and `Master` difficulty levels).
+- **Single Player vs AI** — Play against the Pokémon-aware AI (`Standard` and `Master` difficulty levels) with smooth animated piece moves, skills, and lifelines. AI players use **`50:50`**, **`Contest Move`**, and all 5 Pokémon abilities (AI players do **not** have `Call a Friend`, since they are already AI; the human player's **Call a Friend** button shares the same core search engine).
+- **Watch AI vs AI** — Spectate two Pokémon-aware AIs battling each other with **smooth move animations**, a calm configurable move delay (`1.5s`, `2.5s`, `4.0s`), **Pause / Resume**, **Step Next Move**, live lifeline indicators (`50:50` and `Contest Move`), and automated 3D Chapayev Penalty shootouts on contests or deadlocks.
 - **Play with a Friend (Online Multiplayer)** — Create a private room and share the generated `/?room=CODE` link. Synced over WebSockets with **no time limit** and signed snapshot persistence for seamless reconnects.
 - **Interactive Tutorial** — A 6-stage hands-on walkthrough covering Pokémon deployment, HP & chain lightning, Charmander L-shape fire, mud & Graveler push, lifelines, and 3D Penalty.
 - **3D Penalty Practice** — Jump straight into the Chapayev physics shootout anytime.
+
+---
+
+## Cloud Run Environments (`dev` vs `prod`) & Deployment Policy
+
+PokéChess Arena runs on **two separate Google Cloud Run services** in project `zen-proxy-63zd3` (`us-east1`):
+
+| Environment | Cloud Run Service | URL | Purpose |
+| --- | --- | --- | --- |
+| **Development (`dev`)** | `pokechess-arena-dev` | https://pokechess-arena-dev-278266250854.us-east1.run.app | **Default target for ALL changes, bug fixes, and new features** |
+| **Production (`prod`)** | `pokechess-arena` | https://pokechess-arena.cloud.run | Stable live release — updated **only** on explicit promotion request |
+
+### Deployment Instructions
+1. **Always deploy changes to `dev` (`pokechess-arena-dev`) only.** Never deploy directly to `prod` (`pokechess-arena`) unless explicitly asked to promote to production.
+2. Run tests and build before pruning devDependencies and deploying to `dev`:
+   ```bash
+   npm install
+   npm test
+   node --check server.js
+   npm run build
+   npm prune --omit=dev
+   CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy pokechess-arena-dev \
+     --project="zen-proxy-63zd3" \
+     --billing-project="zen-proxy-63zd3" \
+     --source . --no-build --base-image=nodejs22 --run-upload \
+     --region=us-east1 --allow-unauthenticated \
+     --set-env-vars APP_ENV=dev \
+     --max=1 --no-cpu-boost \
+     --labels=managed-by=antigravity --quiet
+   ```
+3. Only when explicitly promoting a verified `dev` build to production, target `pokechess-arena` (omitting `APP_ENV=dev`).
 
 ---
 
@@ -120,18 +152,24 @@ npm start
 ├── index.html                  # Entry HTML, mobile viewport, favicon & fonts
 ├── server.js                   # Express static server + authoritative WebSocket rooms
 ├── vite.config.js              # Vite bundler & dev proxy configuration
+├── AGENTS.md                   # Repo agent guidelines (dev-only deploys & AI decoupling)
+├── .agents/rules/              # Always-on Antigravity workspace rules
 ├── public/assets/              # Bespoke illustrated artwork for the 5 Pokémon cards
 ├── src/
-│   ├── main.js                 # UI controller, VFX, room links, modals & game flow
+│   ├── main.js                 # UI controller, move animations, AI vs AI, separate workers & modals
 │   ├── assets/piecesSvg.js     # Inline SVG chess pieces, Pokémon tokens & lifeline icons
 │   ├── audio/sfx.js            # Web Audio API sound effects synthesizer
 │   ├── engine/
 │   │   ├── gameEngine.js       # Isomorphic rules engine (HP, mud, push, lifelines, contest)
-│   │   ├── aiEngine.js         # Depth-10+ Alpha-Beta/PVS AI with Zobrist TT & LMR
-│   │   └── aiWorker.js         # Web Worker wrapper for non-blocking AI search
+│   │   ├── aiSearch.js         # Shared core AI search & evaluation (PVS, Zobrist TT, LMR)
+│   │   ├── aiPlayer.js         # Autonomous AI player module (50:50 & Contest Move; no Call a Friend)
+│   │   ├── callFriendAdvisor.js# Human-only Call a Friend advisor (Depth 10+ via aiSearch.js)
+│   │   ├── aiEngine.js         # Compatibility barrel re-exporting shared & role AI modules
+│   │   ├── moveAnimation.js    # Pure animation descriptor helper for moves & Pokémon skills
+│   │   └── aiWorker.js         # Web Worker dispatching ai_turn and call_friend tasks
 │   ├── i18n/translations.js    # Complete English & Russian dictionary + cookie persistence
 │   ├── penalty/penalty3d.js    # Three.js 3D Chapayev physics mini-game (+ 2D fallback)
-│   ├── styles/index.css        # Responsive tabletop theme & board/card/VFX styling
+│   ├── styles/index.css        # Responsive tabletop theme, piece animations & spectator UI
 │   └── tutorial/
 │       └── tutorialController.js # 6-stage interactive playable tutorial
 └── tests/                      # Comprehensive node:test edge-case suite
@@ -140,5 +178,7 @@ npm start
     ├── pokemon-interactions.test.js # Pairwise cross-interaction matrix across all skills
     ├── lifelines-freeze.test.js# 50:50 freeze/unfreeze, Contest Move, settlement edge cases
     ├── penalty-physics.test.js # 3D Chapayev physics, persistent pawns, King knock-off & AI
-    └── ai-search.test.js       # Tactical chain awareness, freeze handling & Depth-10+ search
+    ├── ai-search.test.js       # Tactical chain awareness, freeze handling & Depth-10+ search
+    ├── ai-lifelines-skills.test.js # Decoupled AI, 50:50/Contest, all 5 Pokémon skills & settlement
+    └── ai-regressions.test.js  # Stall, hardMaxTimeMs, worker, contest, 16-ply AIvAI & anim regressions
 ```

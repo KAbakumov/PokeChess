@@ -805,9 +805,9 @@ export function applyMoveRaw(state, move, { fast = false } = {}) {
 /**
  * Generates all strictly legal moves for `state.turn`.
  */
-export function generateLegalMoves(state, { ignoreBannedKey = false } = {}) {
+export function generateLegalMoves(state, { ignoreBannedKey = false, precomputedMud = null } = {}) {
   const color = state.turn;
-  const mud = computeMudGrid(state.board);
+  const mud = precomputedMud || computeMudGrid(state.board);
   const pseudo = [];
 
   for (let r = 0; r < 8; r++) {
@@ -831,6 +831,32 @@ export function generateLegalMoves(state, { ignoreBannedKey = false } = {}) {
 
   if (!ignoreBannedKey && state.bannedMoveKey && legal.length > 1) {
     return legal.filter((m) => getMoveKey(m) !== state.bannedMoveKey);
+  }
+
+  return legal;
+}
+
+export function generateLegalTacticalMoves(state, filterFn, precomputedMud = null) {
+  if (state.bannedMoveKey) {
+    return generateLegalMoves(state, { precomputedMud }).filter((m) => filterFn(m, state));
+  }
+  const color = state.turn;
+  const mud = precomputedMud || computeMudGrid(state.board);
+  const legal = [];
+
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const p = state.board[r][c];
+      if (!p || p.color !== color) continue;
+      const pieceMoves = generatePiecePseudoMoves(state, r, c, mud);
+      for (const move of pieceMoves) {
+        if (!filterFn(move, state)) continue;
+        const { nextState } = applyMoveRaw(state, move, { fast: true });
+        if (!isKingInCheck(nextState, color)) {
+          legal.push(move);
+        }
+      }
+    }
   }
 
   return legal;

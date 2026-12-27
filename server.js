@@ -41,6 +41,11 @@ app.use(express.static(distDir, {
   },
 }));
 
+// Return 404 for missing static assets instead of SPA HTML fallback
+app.get('/assets/*', (_req, res) => {
+  res.status(404).end();
+});
+
 // SPA fallback for /?room=CODE deep links
 app.get('*', (_req, res) => {
   res.sendFile(path.join(distDir, 'index.html'));
