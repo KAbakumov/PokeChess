@@ -12,12 +12,18 @@
 import {
   ALL_TYPES,
   DIRS_8,
+  KNIGHT_OFFSETS,
+  POKEMON_TYPES,
   applyMoveRaw,
+  canContestLastMove,
+  cloneState,
   computeMudGrid,
+  findKing,
   generateLegalMoves,
   getMoveKey,
   getPikachuAffectedSquares,
   isKingInCheck,
+  isSquareAttacked,
   oppositeColor,
 } from './gameEngine.js';
 
@@ -229,7 +235,7 @@ export function evaluateState(state) {
 
       // Slight bonus for active Pokémon controlling center / threatening isolated enemy clusters
       if (p.type === 'grimer') {
-        // Count enemy pieces slowed/immobilized by mud vs own
+        // Count enemy pieces slowed/immobilized by mud vs own (including elemental attackers)
         let enemyMud = 0;
         let ownMud = 0;
         for (const [dr, dc] of DIRS_8) {
@@ -237,12 +243,57 @@ export function evaluateState(state) {
           const nc = c + dc;
           if (nr < 0 || nr > 7 || nc < 0 || nc > 7) continue;
           const q = board[nr][nc];
-          if (q && ['q', 'r', 'b', 'n', 'jigglypuff'].includes(q.type)) {
+          if (q && ['q', 'r', 'b', 'n', 'jigglypuff', 'pikachu', 'charmander'].includes(q.type)) {
             const weight = q.type === 'n' ? 2 : 1;
             if (q.color === p.color) ownMud += weight; else enemyMud += weight;
           }
         }
         val += enemyMud * 32 - ownMud * 18;
+      } else if (p.type === 'graveler') {
+        // Encourage keeping Graveler engaged near pushable pieces, advanced pawns, and mud traps
+        let adjCount = 0;
+        let tacticalBonus = 0;
+        for (const [dr, dc] of DIRS_8) {
+          const nr = r + dr;
+          const nc = c + dc;
+          if (nr < 0 || nr > 7 || nc < 0 || nc > 7) continue;
+          const q = board[nr][nc];
+          if (!q) continue;
+          adjCount++;
+          const qPr = q.color === 'w' ? nr : 7 - nr;
+          if (q.color === p.color && q.type === 'p' && qPr <= 2) {
+            tacticalBonus = Math.max(tacticalBonus, 22);
+          } else if (q.color !== p.color && !mud[nr][nc]) {
+            for (const [pdr, pdc] of DIRS_8) {
+              const mr = nr + pdr;
+              const mc = nc + pdc;
+              if (mr >= 0 && mr < 8 && mc >= 0 && mc < 8 && !board[mr][mc] && mud[mr][mc]) {
+                tacticalBonus = Math.max(tacticalBonus, 22);
+                break;
+              }
+            }
+          }
+        }
+        val += Math.min(42, adjCount * 14) + tacticalBonus;
+      } else if (p.type === 'charmander') {
+        // L-shape fire threat bonus against enemy pieces (higher against 1-HP targets)
+        let fireBonus = 0;
+        for (const [dr, dc] of KNIGHT_OFFSETS) {
+          const nr = r + dr;
+          const nc = c + dc;
+          if (nr < 0 || nr > 7 || nc < 0 || nc > 7) continue;
+          const q = board[nr][nc];
+          if (q && q.color !== p.color) {
+            fireBonus += q.hp <= 1 ? 42 : 18;
+          }
+        }
+        val += fireBonus;
+      } else if (p.type === 'jigglypuff') {
+        // Defensive King-shield bonus when near own King
+        const ownK = findKing(board, p.color);
+        if (ownK && Math.max(Math.abs(ownK.r - r), Math.abs(ownK.c - c)) <= 2) {
+          val += 18;
+        }
       } else if (p.type === 'pikachu') {
         // Bonus for threatening an isolated conductive enemy chain without touching friendly pieces
         let bestClusterBonus = 0;
@@ -281,16 +332,30 @@ export function evaluateState(state) {
   return Math.round(state.turn === 'w' ? score : -score);
 }
 
+function isGravelerPromoPush(state, move) {
+  if (!state || !move || move.kind !== 'graveler_push') return false;
+  const pushed = state.board?.[move.target.r]?.[move.target.c];
+  if (!pushed || pushed.type !== 'p') return false;
+  const promoRow = pushed.color === 'w' ? 0 : 7;
+  return move.to.r === promoRow;
+}
+
 function scoreMoveOrdering(state, move, ttMoveKey, killers, history) {
   const key = getMoveKey(move);
   if (key === ttMoveKey) return 10_000_000;
 
   let s = 0;
   const board = state.board;
+  const mover = move.from ? board[move.from.r]?.[move.from.c] : null;
+  const needsMud =
+    move.kind === 'graveler_push' ||
+    (move.kind === 'deploy' && move.pokemonType === 'grimer') ||
+    (move.kind === 'move' && mover?.type === 'grimer');
+  const mud = needsMud ? computeMudGrid(board) : null;
+
   if (move.kind === 'capture' || move.kind === 'en_passant') {
-    const attacker = board[move.from.r]?.[move.from.c];
     const victim = move.kind === 'en_passant' ? { type: 'p' } : board[move.to.r]?.[move.to.c];
-    s += 500_000 + (PIECE_VALUE[victim?.type] ?? 100) * 10 - (PIECE_VALUE[attacker?.type] ?? 100);
+    s += 500_000 + (PIECE_VALUE[victim?.type] ?? 100) * 10 - (PIECE_VALUE[mover?.type] ?? 100);
   } else if (move.kind === 'pikachu_attack') {
     const affected = getPikachuAffectedSquares(board, move.target.r, move.target.c);
     let ev = 0;
@@ -317,9 +382,68 @@ function scoreMoveOrdering(state, move, ttMoveKey, killers, history) {
     s += 45_000;
   } else if (move.kind === 'deploy') {
     // Prefer deploying attackers early when back rank is clear
-    s += move.pokemonType === 'pikachu' || move.pokemonType === 'charmander' ? 28_000 : 12_000;
+    s += move.pokemonType === 'pikachu' || move.pokemonType === 'charmander' ? 28_000 : 16_000;
+    if (move.pokemonType === 'grimer') {
+      for (const [dr, dc] of DIRS_8) {
+        const nr = move.to.r + dr;
+        const nc = move.to.c + dc;
+        if (nr < 0 || nr > 7 || nc < 0 || nc > 7) continue;
+        const q = board[nr][nc];
+        if (!q) continue;
+        if (q.color !== state.turn) {
+          if (q.type === 'n') s += 95_000;
+          else if (q.type === 'q') s += 75_000;
+          else if (['r', 'b', 'pikachu', 'charmander'].includes(q.type)) s += 35_000;
+        } else if (q.type === 'n' || q.type === 'q') {
+          s -= 25_000;
+        }
+      }
+    }
+    if (isKingInCheck(state, state.turn)) {
+      s += 110_000;
+    }
   } else if (move.kind === 'graveler_push') {
-    s += 8_000;
+    if (isGravelerPromoPush(state, move)) {
+      s += 460_000;
+    } else {
+      const pushed = board[move.target.r]?.[move.target.c];
+      const mobile = pushed && ['n', 'q', 'r', 'b', 'pikachu', 'charmander', 'jigglypuff'].includes(pushed.type);
+      if (pushed && pushed.color !== state.turn && mobile && !mud[move.target.r][move.target.c] && mud[move.to.r][move.to.c]) {
+        s += pushed.type === 'n' ? 140_000 : (pushed.type === 'q' || pushed.type === 'r') ? 95_000 : 55_000;
+      } else if (pushed && pushed.color === state.turn && mobile && mud[move.target.r][move.target.c] && !mud[move.to.r][move.to.c]) {
+        s += (pushed.type === 'n' || pushed.type === 'q') ? 85_000 : 50_000;
+      } else if (pushed && pushed.color === state.turn && pushed.type === 'p' && (pushed.color === 'w' ? move.to.r < move.target.r : move.to.r > move.target.r)) {
+        s += 38_000;
+      } else {
+        s += 14_000;
+      }
+    }
+  } else if (move.kind === 'move' && mover) {
+    if (mover.type === 'grimer') {
+      for (const [dr, dc] of DIRS_8) {
+        const nr = move.to.r + dr;
+        const nc = move.to.c + dc;
+        if (nr < 0 || nr > 7 || nc < 0 || nc > 7) continue;
+        const q = board[nr][nc];
+        if (!q || q.color === state.turn) continue;
+        if (q.type === 'n') s += 95_000;
+        else if (q.type === 'q') s += 70_000;
+        else if (['r', 'b', 'pikachu', 'charmander'].includes(q.type)) s += 30_000;
+      }
+    } else if (mover.type === 'charmander') {
+      for (const [dr, dc] of KNIGHT_OFFSETS) {
+        const nr = move.to.r + dr;
+        const nc = move.to.c + dc;
+        if (nr < 0 || nr > 7 || nc < 0 || nc > 7) continue;
+        const q = board[nr][nc];
+        if (q && q.color !== state.turn && (q.hp <= 1 || ['q', 'r', 'k'].includes(q.type))) {
+          s += 32_000;
+          break;
+        }
+      }
+    } else if (mover.type === 'jigglypuff' && isKingInCheck(state, state.turn)) {
+      s += 95_000;
+    }
   }
 
   if (killers && key === killers[0]) s += 90_000;
@@ -330,13 +454,14 @@ function scoreMoveOrdering(state, move, ttMoveKey, killers, history) {
   return s;
 }
 
-function isTacticalMove(move) {
+function isTacticalMove(move, state = null) {
   return (
     move.kind === 'capture' ||
     move.kind === 'en_passant' ||
     move.kind === 'pikachu_attack' ||
     move.kind === 'charmander_attack' ||
-    Boolean(move.promotion)
+    Boolean(move.promotion) ||
+    Boolean(state && isGravelerPromoPush(state, move))
   );
 }
 
@@ -353,7 +478,7 @@ function quiescence(ctx, state, alpha, beta, qDepth) {
   if (qDepth <= 0) return standPat;
 
   const moves = generateLegalMoves(state)
-    .filter(isTacticalMove)
+    .filter((m) => isTacticalMove(m, state))
     .map((m) => ({ m, s: scoreMoveOrdering(state, m, '', null, ctx.history) }))
     .filter(({ m, s }) => m.kind !== 'pikachu_attack' || s >= 0);
   moves.sort((a, b) => b.s - a.s);
@@ -445,7 +570,7 @@ function pvs(ctx, state, depth, alpha, beta, ply, allowNull) {
   for (let i = 0; i < limit; i++) {
     const move = scored[i].m;
     const mKey = getMoveKey(move);
-    const tactical = isTacticalMove(move);
+    const tactical = isTacticalMove(move, state);
     const { nextState } = applyMoveRaw(state, move, { fast: true });
 
     let score;
@@ -551,7 +676,7 @@ export function findBestMove(state, options = {}) {
       if (i === 0) {
         score = -pvs(ctx, nextState, depth - 1, -beta, -alpha, 1, true);
       } else {
-        const red = depth >= 4 && !isTacticalMove(move) && i >= 4 ? 2 : 0;
+        const red = depth >= 4 && !isTacticalMove(move, state) && i >= 4 ? 2 : 0;
         score = -pvs(ctx, nextState, Math.max(0, depth - 1 - red), -alpha - 1, -alpha, 1, true);
         if (!ctx.aborted && score > alpha) {
           score = -pvs(ctx, nextState, depth - 1, -beta, -alpha, 1, true);
@@ -606,4 +731,150 @@ export function findBestMove(state, options = {}) {
     nodes: ctx.nodes,
     elapsedMs: Date.now() - start,
   };
+}
+
+function evalForColor(state, color) {
+  const raw = evaluateState(state);
+  return state.turn === color ? raw : -raw;
+}
+
+/**
+ * Decides whether the AI should activate Contest Move against the opponent's last move.
+ * Contests immediate checkmate or major uncompensated material loss (skipping equal trades).
+ */
+export function shouldAIContestMove(state, aiColor) {
+  if (!canContestLastMove(state, aiColor)) {
+    return { shouldContest: false, reason: 'unavailable', evalDrop: 0 };
+  }
+  const opp = oppositeColor(aiColor);
+  if (state.status === 'checkmate' && state.winner === opp) {
+    return { shouldContest: true, reason: 'checkmate', evalDrop: MATE_SCORE };
+  }
+
+  const pre = state.preLastMoveSnapshot;
+  const preEval = evalForColor(pre, aiColor);
+  const postStatic = evalForColor(state, aiColor);
+  const staticDrop = preEval - postStatic;
+  if (staticDrop < 380) {
+    return { shouldContest: false, reason: 'minor_swing', evalDrop: staticDrop };
+  }
+  if (generateLegalMoves(pre).length <= 1) {
+    return { shouldContest: false, reason: 'sole_move', evalDrop: 0 };
+  }
+
+  // Verify the loss is not immediately recoverable (e.g., equal Queen trade)
+  const reply = findBestMove(state, { minDepth: 2, maxDepth: 2, maxTimeMs: 180 });
+  const postBest = reply.move ? reply.score : postStatic;
+  const netDrop = preEval - postBest;
+  if (netDrop >= 380) {
+    return { shouldContest: true, reason: 'major_loss', evalDrop: netDrop };
+  }
+  return { shouldContest: false, reason: 'recapturable', evalDrop: netDrop };
+}
+
+/**
+ * Decides whether the AI should activate 50:50 to freeze half of the opponent's pieces.
+ */
+export function shouldAIUseFiftyFifty(state, aiColor) {
+  if ((state.status !== 'active' && state.status !== 'check') || state.turn !== aiColor || state.lifelines[aiColor].fiftyFifty) {
+    return { shouldUse: false, reason: 'unavailable' };
+  }
+  const opp = oppositeColor(aiColor);
+  const mud = computeMudGrid(state.board);
+  let oppPieces = 0;
+  let ownKing = null;
+  let threatenedHighValue = false;
+  let hasAdvancedAttacker = false;
+
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const p = state.board[r][c];
+      if (!p) continue;
+      if (p.color === opp) {
+        oppPieces++;
+        continue;
+      }
+      if (p.type === 'k') ownKing = p;
+      if (!p.frozenTurns && (PIECE_VALUE[p.type] ?? 0) >= 460 && p.type !== 'k') {
+        if (isSquareAttacked(state, r, c, opp, p.hp, mud)) {
+          threatenedHighValue = true;
+        }
+      }
+      const advanced = aiColor === 'w' ? r <= 3 : r >= 4;
+      if (advanced && ['q', 'r', 'b', 'n', 'pikachu', 'charmander'].includes(p.type)) {
+        hasAdvancedAttacker = true;
+      }
+    }
+  }
+
+  if (oppPieces < 2) return { shouldUse: false, reason: 'too_few_targets' };
+  if (isKingInCheck(state, aiColor, mud)) return { shouldUse: true, reason: 'in_check' };
+  if (ownKing && ownKing.hp <= 1 && oppPieces >= 3) return { shouldUse: true, reason: 'king_low_hp' };
+  if (threatenedHighValue && oppPieces >= 4) return { shouldUse: true, reason: 'protect_high_value' };
+  if (state.fullMoveNumber >= 7 && oppPieces >= 6 && hasAdvancedAttacker) {
+    return { shouldUse: true, reason: 'middlegame_attack' };
+  }
+  return { shouldUse: false, reason: 'hold' };
+}
+
+/**
+ * Decides whether the AI should consult its Call a Friend (Depth-10+ deep search) lifeline.
+ */
+export function shouldAIUseCallFriend(state, aiColor) {
+  if ((state.status !== 'active' && state.status !== 'check') || state.turn !== aiColor || state.lifelines[aiColor].callFriend) {
+    return { shouldUse: false, reason: 'unavailable' };
+  }
+  const inCheck = isKingInCheck(state, aiColor);
+  if (state.fiftyFiftyUsedThisTurn && !inCheck) {
+    return { shouldUse: false, reason: 'after_fifty_fifty' };
+  }
+  const legal = generateLegalMoves(state);
+  if (legal.length <= 2) {
+    return { shouldUse: false, reason: 'forced_move' };
+  }
+  const tacticalCount = legal.filter((m) => isTacticalMove(m, state)).length;
+  let hasActivePokemon = false;
+  outer: for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const p = state.board[r][c];
+      if (p && POKEMON_TYPES.includes(p.type)) {
+        hasActivePokemon = true;
+        break outer;
+      }
+    }
+  }
+
+  if (inCheck && state.lifelines[aiColor].fiftyFifty && legal.length >= 3) {
+    return { shouldUse: true, reason: 'check_defense' };
+  }
+  if (state.fullMoveNumber >= 4 && tacticalCount >= 3) {
+    return { shouldUse: true, reason: 'complex_tactics' };
+  }
+  if (state.fullMoveNumber >= 6 && (tacticalCount >= 1 || hasActivePokemon) && Math.abs(evaluateState(state)) <= 650) {
+    return { shouldUse: true, reason: 'critical_middlegame' };
+  }
+  return { shouldUse: false, reason: 'hold' };
+}
+
+/**
+ * Marks Call a Friend as spent for `state.turn` and executes a Depth-10+ search.
+ */
+export function useAICallFriendMove(state, options = {}) {
+  const color = state.turn;
+  if ((state.status !== 'active' && state.status !== 'check') || state.lifelines[color].callFriend) {
+    return { ok: false, error: 'LIFELINE_UNAVAILABLE' };
+  }
+  const next = cloneState(state, true);
+  next.lifelines[color].callFriend = true;
+  next.callFriendUsedThisTurn = true;
+  const minDepth = Math.max(10, options.minDepth ?? 10);
+  const maxDepth = Math.max(minDepth, options.maxDepth ?? 10);
+  const searchRes = findBestMove(next, {
+    minDepth,
+    maxDepth,
+    maxTimeMs: options.maxTimeMs ?? 4200,
+    randomness: 0,
+    onProgress: options.onProgress,
+  });
+  return { ok: true, state: next, ...searchRes };
 }

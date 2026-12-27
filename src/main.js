@@ -93,7 +93,7 @@ const app = {
   t: null,
   muted: isMuted(),
   screen: 'menu', // 'menu' | 'game'
-  mode: null, // 'solo' | 'multiplayer' | 'tutorial'
+  mode: null, // 'solo' | 'aivsai' | 'multiplayer' | 'tutorial'
   difficulty: 'standard', // 'standard' | 'master'
   localColor: 'w',
   state: createInitialState(),
@@ -106,13 +106,24 @@ const app = {
   aiRequestId: 0,
   aiSuggestion: null, // { move, depth, score, label }
   aiProgress: null, // { depth }
+  activeWorkerPurpose: null, // 'callFriend' | 'aiMove' | 'aiCallFriendMove' | null
+  activeWorkerColor: null,
+  aiSearchStartedAt: 0,
+  aiTimers: [],
   lifelineModal: null, // 'callFriend' | 'fiftyFifty' | 'contest' | null
   helpModalOpen: false,
   helpTab: 'overview',
   toasts: [],
   floatingDamages: [], // { id, r, c, text }
-  vfxBeam: null, // { type: 'electric'|'fire'|'push', from, target, splash? }
+  vfxBeam: null, // { type: 'electric'|'fire'|'push', from, target, to?, splash? }
+  moveAnim: null, // active piece flight animation descriptor
+  moveAnimTimer: null,
   statusNotice: null, // { text, tone }
+
+  // Watch AI vs AI spectator settings
+  aivsaiPaused: false,
+  aivsaiDelayMs: 2500,
+  aivsaiStepOnce: false,
 
   // Tutorial
   tutorialStage: 0,
@@ -136,6 +147,159 @@ const app = {
 };
 app.t = makeTranslator(app.lang);
 
+function isColorControlledByAI(color) {
+  return app.mode === 'aivsai' || (app.mode === 'solo' && color !== app.localColor);
+}
+
+function sideDisplayName(color) {
+  if (app.mode === 'aivsai') {
+    return app.t(color === 'w' ? 'aiWhiteLabel' : 'aiBlackLabel');
+  }
+  if (app.mode === 'solo') {
+    return color === app.localColor
+      ? app.t('you')
+      : `${app.t('aiLabel')} (${app.t(color === 'w' ? 'white' : 'black')})`;
+  }
+  return app.t(color === 'w' ? 'white' : 'black');
+}
+
+function scheduleAITimer(fn, ms) {
+  let id = null;
+  id = setTimeout(() => {
+    app.aiTimers = app.aiTimers.filter((t) => t !== id);
+    fn();
+  }, ms);
+  app.aiTimers.push(id);
+  return id;
+}
+
+function cancelPendingAI() {
+  for (const id of app.aiTimers) clearTimeout(id);
+  app.aiTimers = [];
+  app.aiRequestId += 1;
+  app.aiThinking = false;
+  app.aiProgress = null;
+  app.activeWorkerPurpose = null;
+  app.activeWorkerColor = null;
+  app.aivsaiStepOnce = false;
+}
+
+function clearMoveAnimation() {
+  if (app.moveAnimTimer) {
+    clearTimeout(app.moveAnimTimer);
+    app.moveAnimTimer = null;
+  }
+  app.moveAnim = null;
+  document.querySelectorAll('.board-anim-layer').forEach((el) => el.remove());
+  document.querySelectorAll('.piece-wrap.anim-hidden').forEach((el) => el.classList.remove('anim-hidden'));
+}
+
+function startMoveAnimation(preBoard, move, events, { dramatic = false } = {}) {
+  if (!preBoard || !move) return;
+  clearMoveAnimation();
+
+  const duration = dramatic ? 580 : 350;
+  const movers = [];
+  const bumpers = [];
+  const fadingVictims = [];
+  const hiddenSquares = new Set();
+  let projectile = null;
+
+  const mover = move.from ? preBoard[move.from.r]?.[move.from.c] : null;
+
+  if (move.kind === 'deploy') {
+    const color = app.state?.turn || (move.to.r === 7 ? 'w' : 'b');
+    const deployedPiece = events?.deployed?.piece || { type: move.pokemonType, color, hp: 2, maxHp: 2 };
+    movers.push({
+      piece: deployedPiece,
+      from: { r: move.to.r, c: move.to.c },
+      to: { r: move.to.r, c: move.to.c },
+      isDeploy: true,
+      isJump: false,
+    });
+    hiddenSquares.add(`${move.to.r},${move.to.c}`);
+  } else if (move.kind === 'graveler_push') {
+    if (mover) {
+      bumpers.push({ piece: mover, from: move.from, toward: move.target, ratio: 0.36 });
+    }
+    const pushed = preBoard[move.target.r]?.[move.target.c];
+    if (pushed) {
+      const displayPiece = events?.promoted
+        ? { ...pushed, type: events.promoted.type, hp: 2, maxHp: 2 }
+        : pushed;
+      movers.push({
+        piece: displayPiece,
+        from: move.target,
+        to: move.to,
+        isDeploy: false,
+        isJump: false,
+      });
+      hiddenSquares.add(`${move.to.r},${move.to.c}`);
+    }
+  } else if (move.kind === 'pikachu_attack' || move.kind === 'charmander_attack') {
+    if (mover) {
+      bumpers.push({ piece: mover, from: move.from, toward: move.target, ratio: 0.28 });
+    }
+    for (const cap of events?.captured || []) {
+      fadingVictims.push({ piece: cap, at: { r: cap.r, c: cap.c } });
+    }
+    if (move.kind === 'charmander_attack') {
+      projectile = { type: 'fire', from: move.from, to: move.target };
+    }
+  } else if (move.kind === 'castle_k' || move.kind === 'castle_q') {
+    const homeRow = move.to.r;
+    const rookFromC = move.kind === 'castle_k' ? 7 : 0;
+    const rookToC = move.kind === 'castle_k' ? 5 : 3;
+    if (mover) {
+      movers.push({ piece: mover, from: move.from, to: move.to, isDeploy: false, isJump: false });
+      hiddenSquares.add(`${move.to.r},${move.to.c}`);
+    }
+    const rook = preBoard[homeRow]?.[rookFromC];
+    if (rook) {
+      movers.push({
+        piece: rook,
+        from: { r: homeRow, c: rookFromC },
+        to: { r: homeRow, c: rookToC },
+        isDeploy: false,
+        isJump: false,
+      });
+      hiddenSquares.add(`${homeRow},${rookToC}`);
+    }
+  } else {
+    if (mover) {
+      const displayPiece = events?.promoted
+        ? { ...mover, type: events.promoted.type, hp: 2, maxHp: 2 }
+        : mover;
+      movers.push({
+        piece: displayPiece,
+        from: move.from,
+        to: move.to,
+        isDeploy: false,
+        isJump: mover.type === 'n',
+      });
+      hiddenSquares.add(`${move.to.r},${move.to.c}`);
+    }
+    for (const cap of events?.captured || []) {
+      fadingVictims.push({ piece: cap, at: { r: cap.r, c: cap.c } });
+    }
+  }
+
+  if (movers.length === 0 && bumpers.length === 0 && fadingVictims.length === 0 && !projectile) return;
+
+  app.moveAnim = {
+    startTime: performance.now(),
+    duration,
+    movers,
+    bumpers,
+    fadingVictims,
+    hiddenSquares,
+    projectile,
+  };
+  app.moveAnimTimer = setTimeout(() => {
+    clearMoveAnimation();
+  }, duration + 25);
+}
+
 function getAIWorker() {
   if (!app.aiWorker) {
     app.aiWorker = new Worker(new URL('./engine/aiWorker.js', import.meta.url), { type: 'module' });
@@ -149,7 +313,7 @@ function handleWorkerMessage(e) {
   if (!data || data.requestId !== app.aiRequestId) return;
 
   if (data.type === 'progress') {
-    if (app.activeWorkerPurpose === 'callFriend') {
+    if (app.activeWorkerPurpose === 'callFriend' || app.activeWorkerPurpose === 'aiCallFriendMove') {
       app.aiProgress = { depth: data.depth };
       render();
     }
@@ -160,6 +324,7 @@ function handleWorkerMessage(e) {
     if (app.activeWorkerPurpose === 'callFriend') {
       app.aiThinking = false;
       app.aiProgress = null;
+      app.activeWorkerPurpose = null;
       if (data.move) {
         app.aiSuggestion = {
           move: data.move,
@@ -173,11 +338,48 @@ function handleWorkerMessage(e) {
       return;
     }
 
-    if (app.activeWorkerPurpose === 'aiMove') {
+    if (app.activeWorkerPurpose === 'aiCallFriendMove') {
       app.aiThinking = false;
       app.aiProgress = null;
-      if (data.move && app.mode === 'solo' && app.state.turn !== app.localColor && !app.penaltyOpen) {
-        executeLocalMove(data.move, true);
+      app.activeWorkerPurpose = null;
+      if (data.move && (app.mode === 'solo' || app.mode === 'aivsai') && isColorControlledByAI(app.state.turn) && !app.penaltyOpen) {
+        app.aiSuggestion = {
+          move: data.move,
+          depth: Math.max(10, data.depth || 10),
+          score: data.score,
+          label: formatMoveShort(app.state, data.move),
+        };
+        render();
+        scheduleAITimer(() => {
+          app.aiSuggestion = null;
+          if ((app.mode === 'solo' || app.mode === 'aivsai') && isColorControlledByAI(app.state.turn) && !app.penaltyOpen) {
+            executeLocalMove(data.move, true);
+          } else {
+            render();
+          }
+        }, 650);
+      } else {
+        render();
+      }
+      return;
+    }
+
+    if (app.activeWorkerPurpose === 'aiMove') {
+      const elapsed = performance.now() - (app.aiSearchStartedAt || 0);
+      const waitMs = Math.max(0, 260 - elapsed);
+      app.aiThinking = false;
+      app.aiProgress = null;
+      app.activeWorkerPurpose = null;
+      if (data.move && (app.mode === 'solo' || app.mode === 'aivsai') && isColorControlledByAI(app.state.turn) && !app.penaltyOpen) {
+        if (waitMs > 16) {
+          scheduleAITimer(() => {
+            if ((app.mode === 'solo' || app.mode === 'aivsai') && isColorControlledByAI(app.state.turn) && !app.penaltyOpen) {
+              executeLocalMove(data.move, true);
+            }
+          }, waitMs);
+        } else {
+          executeLocalMove(data.move, true);
+        }
       } else {
         render();
       }
@@ -215,6 +417,12 @@ function triggerMoveVfx(move, events) {
     (events.damaged || []).forEach((d) => spawnFloatingDamage(d.r, d.c, d.killed ? 'KO!' : '-1 HP'));
   } else if (events?.kind === 'graveler_push') {
     playPush();
+    app.vfxBeam = {
+      type: 'push',
+      from: move.from,
+      target: move.target,
+      to: move.to,
+    };
   } else if (events?.kind === 'deploy') {
     playDeploy();
   } else if (events?.captured?.length > 0) {
@@ -224,7 +432,7 @@ function triggerMoveVfx(move, events) {
   }
 
   if (app.vfxBeam) {
-    const duration = app.vfxBeam.type === 'electric' ? 950 : 680;
+    const duration = app.vfxBeam.type === 'electric' ? 950 : 700;
     setTimeout(() => {
       app.vfxBeam = null;
       render();
@@ -244,6 +452,8 @@ function spawnFloatingDamage(r, c, text) {
 /* ---------- Game Lifecycle ---------- */
 function startSoloGame() {
   disconnectWs();
+  cancelPendingAI();
+  clearMoveAnimation();
   app.mode = 'solo';
   app.screen = 'game';
   app.localColor = 'w';
@@ -259,8 +469,32 @@ function startSoloGame() {
   render();
 }
 
+function startAiVsAiGame() {
+  disconnectWs();
+  cancelPendingAI();
+  clearMoveAnimation();
+  app.mode = 'aivsai';
+  app.screen = 'game';
+  app.localColor = 'w';
+  app.aivsaiPaused = false;
+  app.aivsaiStepOnce = false;
+  app.state = createInitialState();
+  app.selectedSquare = null;
+  app.selectedCard = null;
+  app.pushPhase = null;
+  app.legalMovesForSelection = [];
+  app.aiSuggestion = null;
+  app.statusNotice = null;
+  app.tutorialSpec = null;
+  app.penaltyOffer = null;
+  render();
+  maybeScheduleNextAI(900);
+}
+
 function startTutorial(stageIdx = 0) {
   disconnectWs();
+  cancelPendingAI();
+  clearMoveAnimation();
   app.mode = 'tutorial';
   app.screen = 'game';
   app.localColor = 'w';
@@ -281,12 +515,14 @@ function startTutorial(stageIdx = 0) {
 }
 
 function executeLocalMove(move, isAI = false) {
+  const preBoard = app.state.board;
   const res = commitMove(app.state, move);
   if (!res.ok) {
     showToast(app.t('errorIllegal'));
     return;
   }
 
+  startMoveAnimation(preBoard, res.move, res.events, { dramatic: isAI || app.mode === 'aivsai' });
   app.state = res.state;
   app.selectedSquare = null;
   app.selectedCard = null;
@@ -305,27 +541,136 @@ function executeLocalMove(move, isAI = false) {
     return;
   }
 
-  if (app.mode === 'solo' && app.state.turn !== app.localColor && (app.state.status === 'active' || app.state.status === 'check')) {
-    scheduleAIMove();
-  }
+  maybeScheduleNextAI();
 }
 
-function scheduleAIMove() {
-  if (app.mode !== 'solo' || app.penaltyOpen) return;
+function shouldAutoSettleAiVsAi(state) {
+  if (app.mode !== 'aivsai') return false;
+  if (state.status === 'stalemate') return true;
+  if (state.halfMoveClock >= 24) return true;
+  const noCards = state.hands.w.length + state.hands.b.length === 0;
+  return canOfferPenaltySettlement(state) && noCards && state.fullMoveNumber >= 14;
+}
+
+function maybeScheduleNextAI(customDelayMs = null) {
+  if (app.penaltyOpen || (app.mode !== 'solo' && app.mode !== 'aivsai')) return;
+  if (app.mode === 'aivsai' && app.aivsaiPaused && !app.aivsaiStepOnce) return;
+
+  const turnColor = app.state.turn;
+  if (!isColorControlledByAI(turnColor)) return;
+
+  const contestCheck = shouldAIContestMove(app.state, turnColor);
+  const settle = !contestCheck.shouldContest && shouldAutoSettleAiVsAi(app.state);
+  const canMove = app.state.status === 'active' || app.state.status === 'check';
+  if (!contestCheck.shouldContest && !settle && !canMove) return;
+
+  let delay;
+  if (customDelayMs !== null) {
+    delay = customDelayMs;
+  } else if (contestCheck.shouldContest && app.state.status === 'checkmate') {
+    delay = 1350;
+  } else if (app.mode === 'aivsai') {
+    delay = app.aivsaiStepOnce ? 250 : app.aivsaiDelayMs;
+  } else {
+    delay = 580;
+  }
+
+  scheduleAITimer(() => runAITurn(), delay);
+}
+
+function runAITurn() {
+  if (app.penaltyOpen || (app.mode !== 'solo' && app.mode !== 'aivsai')) return;
+  if (app.mode === 'aivsai' && app.aivsaiPaused && !app.aivsaiStepOnce) return;
+  if (app.aivsaiStepOnce) app.aivsaiStepOnce = false;
+
+  const aiColor = app.state.turn;
+  if (!isColorControlledByAI(aiColor)) return;
+
+  // 1) AI Contest Move lifeline
+  const contestDecision = shouldAIContestMove(app.state, aiColor);
+  if (contestDecision.shouldContest) {
+    playGavel();
+    const msg = app.t('aiUsedContest', { side: sideDisplayName(aiColor) });
+    showToast(msg, 3800);
+    app.statusNotice = { text: msg, tone: 'danger' };
+    openLocalPenalty('contest', aiColor, false);
+    return;
+  }
+
+  // 2) AI vs AI deadlock / stalemate settlement
+  if (shouldAutoSettleAiVsAi(app.state)) {
+    showToast(app.t('aiSettleDeadlock'), 3800);
+    openLocalPenalty('settlement', aiColor, false);
+    return;
+  }
+
+  // 3) Standard turn guard
+  if (app.state.status !== 'active' && app.state.status !== 'check') return;
+
+  // 4) AI 50:50 lifeline
+  if (!app.state.fiftyFiftyUsedThisTurn && shouldAIUseFiftyFifty(app.state, aiColor).shouldUse) {
+    const res = applyFiftyFifty(app.state, aiColor);
+    if (res.ok) {
+      app.state = res.state;
+      playFreeze();
+      const msg = app.t('aiUsedFiftyFifty', {
+        side: sideDisplayName(aiColor),
+        count: res.frozenSquares.length,
+      });
+      showToast(msg, 3600);
+      app.statusNotice = { text: msg, tone: 'ice' };
+      render();
+      scheduleAITimer(() => runAIMoveSearch(aiColor), 950);
+      return;
+    }
+  }
+
+  // 5) Search & play move (optionally via AI Call a Friend Depth-10+ lifeline)
+  runAIMoveSearch(aiColor);
+}
+
+function runAIMoveSearch(aiColor) {
+  if (app.penaltyOpen || (app.mode !== 'solo' && app.mode !== 'aivsai')) return;
+  if (app.state.turn !== aiColor || !isColorControlledByAI(aiColor)) return;
+  if (app.state.status !== 'active' && app.state.status !== 'check') return;
+
+  const useCallFriend = shouldAIUseCallFriend(app.state, aiColor).shouldUse;
+  if (useCallFriend) {
+    app.state.lifelines[aiColor].callFriend = true;
+    app.state.callFriendUsedThisTurn = true;
+    playLifeline();
+    showToast(app.t('aiUsedCallFriend', { side: sideDisplayName(aiColor), depth: 10 }), 3600);
+    app.aiThinking = true;
+    app.aiProgress = { depth: 1 };
+    app.activeWorkerPurpose = 'aiCallFriendMove';
+    app.activeWorkerColor = aiColor;
+    app.aiSearchStartedAt = performance.now();
+    const reqId = ++app.aiRequestId;
+    render();
+    getAIWorker().postMessage({
+      requestId: reqId,
+      state: app.state,
+      options: { minDepth: 10, maxDepth: 10, maxTimeMs: 4000, randomness: 0 },
+    });
+    return;
+  }
+
   app.aiThinking = true;
+  app.aiProgress = null;
   app.activeWorkerPurpose = 'aiMove';
+  app.activeWorkerColor = aiColor;
+  app.aiSearchStartedAt = performance.now();
   const reqId = ++app.aiRequestId;
   render();
 
-  const worker = getAIWorker();
   const isMaster = app.difficulty === 'master';
-  worker.postMessage({
+  getAIWorker().postMessage({
     requestId: reqId,
     state: app.state,
     options: {
       minDepth: isMaster ? 5 : 3,
       maxDepth: isMaster ? 7 : 4,
-      maxTimeMs: isMaster ? 2600 : 1200,
+      maxTimeMs: isMaster ? 2400 : 1200,
       randomness: isMaster ? 0 : 35,
     },
   });
@@ -373,6 +718,8 @@ function connectWs(onOpen) {
 }
 
 function createOnlineRoom() {
+  cancelPendingAI();
+  clearMoveAnimation();
   connectWs(() => {
     app.mode = 'multiplayer';
     app.ws.send(JSON.stringify({ type: 'create_room' }));
@@ -382,6 +729,8 @@ function createOnlineRoom() {
 function joinOnlineRoom(rawCode) {
   const code = String(rawCode || '').trim().toUpperCase();
   if (!code) return;
+  cancelPendingAI();
+  clearMoveAnimation();
   let savedToken = null;
   let savedSnap = null;
   try {
@@ -436,6 +785,7 @@ function handleWsMessage(msg) {
   }
 
   if (msg.type === 'move_applied') {
+    startMoveAnimation(app.state.board, msg.move, msg.events, { dramatic: msg.by !== app.localColor });
     triggerMoveVfx(msg.move, msg.events);
     app.selectedSquare = null;
     app.selectedCard = null;
@@ -580,9 +930,11 @@ function randomKingX() {
 
 function openLocalPenalty(reason, initiatedBy, isPractice = false) {
   app.penaltyOpen = true;
-  app.penaltyMessage = app.t('penalty.dragHint');
+  const penaltyMode = isPractice ? 'practice' : app.mode === 'aivsai' ? 'aivsai' : 'solo';
+  const shooterIsAI = penaltyMode !== 'practice' && isColorControlledByAI(initiatedBy);
+  app.penaltyMessage = shooterIsAI ? app.t('penalty.aiAiming') : app.t('penalty.dragHint');
   app.penaltySession = {
-    mode: isPractice ? 'practice' : 'solo',
+    mode: penaltyMode,
     reason,
     initiatedBy,
     firstShooter: initiatedBy,
@@ -644,7 +996,8 @@ function mountPenalty3D() {
     app.penaltyController = null;
   }
   const s = app.penaltySession;
-  const isMyShot = s.mode === 'practice' || s.currentShooter === app.localColor;
+  const shooterIsAI = s.mode !== 'practice' && s.mode !== 'multiplayer' && isColorControlledByAI(s.currentShooter);
+  const isMyShot = s.mode === 'practice' || (!shooterIsAI && s.currentShooter === app.localColor);
   app.penaltyController = new Penalty3D(container, {
     onShotLaunch: (payload) => {
       if (s.mode === 'multiplayer') {
@@ -666,6 +1019,10 @@ function mountPenalty3D() {
     kingZ: s.kingZ ?? -3.2,
     interactive: isMyShot,
   });
+  if (shooterIsAI) {
+    app.penaltyMessage = app.t('penalty.aiAiming');
+    app.penaltyController.scheduleAIShot();
+  }
   renderPenaltyHud();
 }
 
@@ -708,7 +1065,7 @@ function advanceLocalPenalty(result) {
 
   if (s.shotsRemaining[shooter] > 0) {
     renderPenaltyHud();
-    if (shooter === app.localColor) {
+    if (!isColorControlledByAI(shooter)) {
       app.penaltyController?.setInteractive(true);
     } else {
       app.penaltyController?.scheduleAIShot();
@@ -752,13 +1109,20 @@ function advanceLocalPenalty(result) {
   const done = nextStage();
   if (done) {
     renderPenaltyHud();
+    if (s.mode === 'aivsai') {
+      scheduleAITimer(() => {
+        if (app.penaltyOpen && app.penaltySession === s) {
+          finishLocalPenalty();
+        }
+      }, 2200);
+    }
     return;
   }
 
   setTimeout(() => {
     if (!app.penaltyController || !app.penaltySession) return;
     s.kingX = randomKingX();
-    const isMy = s.currentShooter === app.localColor;
+    const isMy = !isColorControlledByAI(s.currentShooter);
     app.penaltyController.setupBatch({
       shooterColor: s.currentShooter,
       pawnCount: s.overtime ? 1 : 5,
@@ -784,10 +1148,10 @@ function finishLocalPenalty() {
     showToast(app.t(won ? 'contestWon' : 'contestLost'), 3600);
     if (won) {
       app.statusNotice = { text: app.t('bannedMoveNotice'), tone: 'normal' };
-      if (app.state.turn !== app.localColor && app.mode === 'solo') {
-        scheduleAIMove();
-      }
     }
+    render();
+    maybeScheduleNextAI();
+    return;
   } else if (s.reason === 'settlement') {
     app.state.status = 'penalty_win';
     app.state.winner = s.winner;
@@ -990,6 +1354,17 @@ function renderLanding() {
         </article>
 
         <article class="mode-card">
+          <div class="mode-icon">⚔️</div>
+          <h2>${escapeHtml(app.t('aiVsAi'))}</h2>
+          <p>${escapeHtml(app.t('aiVsAiDesc'))}</p>
+          <div class="diff-row">
+            <button class="diff-chip ${app.difficulty === 'standard' ? 'active' : ''}" data-diff="standard">${escapeHtml(app.t('diffStandard'))}</button>
+            <button class="diff-chip ${app.difficulty === 'master' ? 'active' : ''}" data-diff="master">${escapeHtml(app.t('diffMaster'))}</button>
+          </div>
+          <button id="btn-start-aivsai" class="primary-btn">${escapeHtml(app.t('watchMatchBtn'))}</button>
+        </article>
+
+        <article class="mode-card">
           <div class="mode-icon">🔗</div>
           <h2>${escapeHtml(app.t('multiplayer'))}</h2>
           <p>${escapeHtml(app.t('multiplayerDesc'))}</p>
@@ -1018,20 +1393,63 @@ function renderLanding() {
   `;
 }
 
+function renderSpectatorBar() {
+  const delays = [1500, 2500, 4000];
+  return `
+    <div class="spectator-bar">
+      <div class="spectator-title">
+        <span>⚔️ ${escapeHtml(app.t('spectatorBarTitle'))}</span>
+        ${app.aivsaiPaused ? `<span class="spectator-paused-pill">${escapeHtml(app.t('pausedBadge'))}</span>` : ''}
+      </div>
+      <div class="spectator-controls">
+        <button id="btn-aivsai-toggle" class="pill-btn ${app.aivsaiPaused ? 'active' : ''}">
+          ${app.aivsaiPaused ? '▶ ' + escapeHtml(app.t('resumeBtn')) : '⏸ ' + escapeHtml(app.t('pauseBtn'))}
+        </button>
+        ${app.aivsaiPaused ? `<button id="btn-aivsai-step" class="pill-btn">⏭ ${escapeHtml(app.t('stepMoveBtn'))}</button>` : ''}
+        <div class="delay-group" aria-label="${escapeHtml(app.t('moveDelayLabel'))}">
+          <span class="delay-label">${escapeHtml(app.t('moveDelayLabel'))}:</span>
+          ${delays.map((ms) => `
+            <button class="delay-chip ${app.aivsaiDelayMs === ms ? 'active' : ''}" data-aivsai-delay="${ms}">${(ms / 1000).toFixed(1)}s</button>
+          `).join('')}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderMiniLifelines(color) {
+  const ll = app.state.lifelines[color];
+  const items = [
+    { key: 'callFriend', icon: '📞', title: app.t('lifelines.callFriend.name') },
+    { key: 'fiftyFifty', icon: '50:50', title: app.t('lifelines.fiftyFifty.name') },
+    { key: 'contest', icon: '🔨', title: app.t('lifelines.contest.name') },
+  ];
+  return `
+    <div class="mini-lifelines" aria-label="${escapeHtml(app.t('lifelinesTitle'))}">
+      ${items.map((it) => `
+        <span class="mini-ll-pip ${ll[it.key] ? 'spent' : ''}" title="${escapeHtml(it.title)}${ll[it.key] ? ' (' + escapeHtml(app.t('lifelineUsed')) + ')' : ''}">${it.icon}</span>
+      `).join('')}
+    </div>
+  `;
+}
+
 function renderGameWorkspace() {
   const s = app.state;
+  const isWatch = app.mode === 'aivsai';
   const oppColor = oppositeColor(app.localColor);
-  const flipped = app.localColor === 'b';
-  const myTurn = s.turn === app.localColor && (s.status === 'active' || s.status === 'check');
-  const oppTurn = s.turn === oppColor && (s.status === 'active' || s.status === 'check');
-  const showSettlement = app.mode !== 'tutorial' && canOfferPenaltySettlement(s);
-  const canContest = app.mode !== 'tutorial' && canContestLastMove(s, app.localColor);
+  const flipped = !isWatch && app.localColor === 'b';
+  const isActive = s.status === 'active' || s.status === 'check';
+  const myTurn = s.turn === app.localColor && isActive;
+  const oppTurn = s.turn === oppColor && isActive;
+  const showSettlement = app.mode !== 'tutorial' && !isWatch && canOfferPenaltySettlement(s);
+  const canContest = app.mode !== 'tutorial' && !isWatch && canContestLastMove(s, app.localColor);
   const isGameOver = ['checkmate', 'stalemate', 'penalty_win', 'resigned'].includes(s.status);
 
   return `
     <main class="game-shell">
       <section class="board-column">
         ${app.mode === 'tutorial' ? renderTutorialBanner() : ''}
+        ${isWatch ? renderSpectatorBar() : ''}
 
         ${app.mode === 'multiplayer' && app.roomCode ? `
           <div class="room-bar">
@@ -1046,13 +1464,14 @@ function renderGameWorkspace() {
         <div class="player-strip ${oppTurn ? 'active-turn' : ''}">
           <div class="player-identity">
             <span class="color-dot ${oppColor}"></span>
-            <span>${escapeHtml(app.mode === 'solo' ? app.t('aiLabel') : app.t('opponent'))} (${escapeHtml(app.t(oppColor === 'w' ? 'white' : 'black'))})</span>
+            <span>${escapeHtml(isWatch ? app.t('aiBlackLabel') : app.mode === 'solo' ? `${app.t('aiLabel')} (${app.t(oppColor === 'w' ? 'white' : 'black')})` : `${app.t('opponent')} (${app.t(oppColor === 'w' ? 'white' : 'black')})`)}</span>
+            ${(app.mode === 'solo' || isWatch) ? renderMiniLifelines(oppColor) : ''}
             <div class="opp-cards-mini">
               ${s.hands[oppColor].map((c) => `<span class="opp-card-pip" title="${escapeHtml(app.t(`pieces.${c}.name`))}"><img src="${POKEMON_CARD_ART[c]}" alt="" /></span>`).join('')}
             </div>
           </div>
-          <span class="turn-badge ${oppTurn ? 'live' : ''}">
-            ${app.aiThinking && oppTurn ? escapeHtml(app.t('aiThinking')) : oppTurn ? escapeHtml(app.t('oppTurn')) : ''}
+          <span class="turn-badge ${s.status === 'check' && oppTurn ? 'check' : oppTurn ? 'live' : ''}">
+            ${s.status === 'check' && oppTurn ? escapeHtml(app.t('checkAlert')) : app.aiThinking && oppTurn ? escapeHtml(app.t('aiThinking')) : oppTurn ? escapeHtml(isWatch ? app.t('aiBlackLabel') : app.t('oppTurn')) : ''}
           </span>
         </div>
 
@@ -1061,6 +1480,7 @@ function renderGameWorkspace() {
         <div class="board-frame">
           <div class="board-wrapper">
             ${renderBoardGrid(flipped)}
+            ${renderBoardAnimLayer(flipped)}
             ${renderBoardVfxSvg(flipped)}
             ${renderFloatingDamages(flipped)}
           </div>
@@ -1069,10 +1489,16 @@ function renderGameWorkspace() {
         <div class="player-strip ${myTurn ? 'active-turn' : ''}">
           <div class="player-identity">
             <span class="color-dot ${app.localColor}"></span>
-            <span>${escapeHtml(app.t('you'))} (${escapeHtml(app.t(app.localColor === 'w' ? 'white' : 'black'))})</span>
+            <span>${escapeHtml(isWatch ? app.t('aiWhiteLabel') : `${app.t('you')} (${app.t(app.localColor === 'w' ? 'white' : 'black')})`)}</span>
+            ${isWatch ? renderMiniLifelines(app.localColor) : ''}
+            ${isWatch ? `
+              <div class="opp-cards-mini">
+                ${s.hands[app.localColor].map((c) => `<span class="opp-card-pip" title="${escapeHtml(app.t(`pieces.${c}.name`))}"><img src="${POKEMON_CARD_ART[c]}" alt="" /></span>`).join('')}
+              </div>
+            ` : ''}
           </div>
           <span class="turn-badge ${s.status === 'check' && myTurn ? 'check' : myTurn ? 'live' : ''}">
-            ${s.status === 'check' && myTurn ? escapeHtml(app.t('checkAlert')) : myTurn ? escapeHtml(app.t('yourTurn')) : ''}
+            ${s.status === 'check' && myTurn ? escapeHtml(app.t('checkAlert')) : isWatch && app.aiThinking && myTurn ? escapeHtml(app.t('aiThinking')) : myTurn ? escapeHtml(isWatch ? app.t('aiWhiteLabel') : app.t('yourTurn')) : ''}
           </span>
         </div>
 
@@ -1092,46 +1518,84 @@ function renderGameWorkspace() {
       </section>
 
       <aside class="control-rail">
-        <div class="panel">
-          <div class="panel-header">
-            <h3 class="panel-title">${escapeHtml(app.t('lifelinesTitle'))}</h3>
+        ${isWatch ? `
+          <div class="panel">
+            <div class="panel-header">
+              <h3 class="panel-title">${escapeHtml(app.t('bothLifelinesTitle'))}</h3>
+            </div>
+            <div class="dual-ai-status">
+              <div class="dual-ai-row">
+                <span class="dual-ai-label"><span class="color-dot w"></span> ${escapeHtml(app.t('aiWhiteLabel'))}</span>
+                ${renderMiniLifelines('w')}
+              </div>
+              <div class="dual-ai-row">
+                <span class="dual-ai-label"><span class="color-dot b"></span> ${escapeHtml(app.t('aiBlackLabel'))}</span>
+                ${renderMiniLifelines('b')}
+              </div>
+            </div>
           </div>
-          <div class="lifelines-grid">
-            ${['callFriend', 'fiftyFifty', 'contest'].map((k) => {
-              const spent = s.lifelines[app.localColor][k];
-              const pulse = app.mode === 'tutorial' && app.tutorialSpec?.highlightLifeline === k;
-              const disabled = spent || (k === 'contest' ? !canContest : !myTurn);
-              return `
-                <button class="lifeline-btn ${spent ? 'spent' : ''} ${pulse ? 'highlight-pulse' : ''}" data-lifeline="${k}" ${disabled && !spent ? '' : ''}>
-                  ${renderLifelineIcon(k)}
-                  <span class="lifeline-label">${escapeHtml(app.t(`lifelines.${k}.short`))}</span>
-                </button>
-              `;
-            }).join('')}
-          </div>
-        </div>
 
-        <div class="panel">
-          <div class="panel-header">
-            <h3 class="panel-title">${escapeHtml(app.t('cardsTitle'))}</h3>
-            ${app.selectedCard ? `<button id="btn-cancel-sel" class="pill-btn" style="padding:3px 8px;font-size:0.72rem;">${escapeHtml(app.t('cancelSelection'))}</button>` : ''}
+          <div class="panel">
+            <div class="panel-header">
+              <h3 class="panel-title">${escapeHtml(app.t('bothCardsTitle'))}</h3>
+            </div>
+            <div class="dual-ai-status">
+              <div class="dual-ai-row">
+                <span class="dual-ai-label"><span class="color-dot w"></span> ${escapeHtml(app.t('white'))}</span>
+                <div class="opp-cards-mini">
+                  ${s.hands.w.length === 0 ? `<span style="font-size:0.72rem;color:var(--text-muted);">${escapeHtml(app.t('noCardsLeft'))}</span>` : s.hands.w.map((c) => `<span class="opp-card-pip" title="${escapeHtml(app.t(`pieces.${c}.name`))}"><img src="${POKEMON_CARD_ART[c]}" alt="" /></span>`).join('')}
+                </div>
+              </div>
+              <div class="dual-ai-row">
+                <span class="dual-ai-label"><span class="color-dot b"></span> ${escapeHtml(app.t('black'))}</span>
+                <div class="opp-cards-mini">
+                  ${s.hands.b.length === 0 ? `<span style="font-size:0.72rem;color:var(--text-muted);">${escapeHtml(app.t('noCardsLeft'))}</span>` : s.hands.b.map((c) => `<span class="opp-card-pip" title="${escapeHtml(app.t(`pieces.${c}.name`))}"><img src="${POKEMON_CARD_ART[c]}" alt="" /></span>`).join('')}
+                </div>
+              </div>
+            </div>
           </div>
-          ${s.hands[app.localColor].length === 0
-            ? `<div style="font-size:0.82rem;color:var(--text-muted);">${escapeHtml(app.t('noCardsLeft'))}</div>`
-            : `<div class="hand-grid">
-                ${s.hands[app.localColor].map((pt) => {
-                  const pulse = app.mode === 'tutorial' && app.tutorialSpec?.highlightCard === pt;
-                  return `
-                    <div class="poke-card ${app.selectedCard === pt ? 'selected' : ''} ${pulse ? 'highlight-pulse' : ''}" data-card="${pt}">
-                      <img src="${POKEMON_CARD_ART[pt]}" alt="${escapeHtml(app.t(`pieces.${pt}.name`))}" />
-                      <span class="poke-card-name">${escapeHtml(app.t(`pieces.${pt}.name`))}</span>
-                      <button class="poke-card-info-btn" data-info="${pt}" title="Info">?</button>
-                    </div>
-                  `;
-                }).join('')}
-              </div>`
-          }
-        </div>
+        ` : `
+          <div class="panel">
+            <div class="panel-header">
+              <h3 class="panel-title">${escapeHtml(app.t('lifelinesTitle'))}</h3>
+            </div>
+            <div class="lifelines-grid">
+              ${['callFriend', 'fiftyFifty', 'contest'].map((k) => {
+                const spent = s.lifelines[app.localColor][k];
+                const pulse = app.mode === 'tutorial' && app.tutorialSpec?.highlightLifeline === k;
+                const disabled = spent || (k === 'contest' ? !canContest : !myTurn);
+                return `
+                  <button class="lifeline-btn ${spent ? 'spent' : ''} ${pulse ? 'highlight-pulse' : ''}" data-lifeline="${k}" ${disabled && !spent ? '' : ''}>
+                    ${renderLifelineIcon(k)}
+                    <span class="lifeline-label">${escapeHtml(app.t(`lifelines.${k}.short`))}</span>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h3 class="panel-title">${escapeHtml(app.t('cardsTitle'))}</h3>
+              ${app.selectedCard ? `<button id="btn-cancel-sel" class="pill-btn" style="padding:3px 8px;font-size:0.72rem;">${escapeHtml(app.t('cancelSelection'))}</button>` : ''}
+            </div>
+            ${s.hands[app.localColor].length === 0
+              ? `<div style="font-size:0.82rem;color:var(--text-muted);">${escapeHtml(app.t('noCardsLeft'))}</div>`
+              : `<div class="hand-grid">
+                  ${s.hands[app.localColor].map((pt) => {
+                    const pulse = app.mode === 'tutorial' && app.tutorialSpec?.highlightCard === pt;
+                    return `
+                      <div class="poke-card ${app.selectedCard === pt ? 'selected' : ''} ${pulse ? 'highlight-pulse' : ''}" data-card="${pt}">
+                        <img src="${POKEMON_CARD_ART[pt]}" alt="${escapeHtml(app.t(`pieces.${pt}.name`))}" />
+                        <span class="poke-card-name">${escapeHtml(app.t(`pieces.${pt}.name`))}</span>
+                        <button class="poke-card-info-btn" data-info="${pt}" title="Info">?</button>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>`
+            }
+          </div>
+        `}
 
         <div class="panel">
           <div class="legend-strip">
@@ -1160,8 +1624,8 @@ function renderGameWorkspace() {
         ` : ''}
 
         <div class="rail-actions">
-          ${app.mode !== 'tutorial' && !isGameOver ? `<button id="btn-resign" class="secondary-btn">🏳 ${escapeHtml(app.t('resignBtn'))}</button>` : ''}
-          ${app.mode === 'solo' ? `<button id="btn-new-game" class="secondary-btn">↻ ${escapeHtml(app.t('newGameBtn'))}</button>` : ''}
+          ${app.mode !== 'tutorial' && !isWatch && !isGameOver ? `<button id="btn-resign" class="secondary-btn">🏳 ${escapeHtml(app.t('resignBtn'))}</button>` : ''}
+          ${(app.mode === 'solo' || isWatch) ? `<button id="btn-new-game" class="secondary-btn">↻ ${escapeHtml(app.t('newGameBtn'))}</button>` : ''}
           ${app.mode === 'multiplayer' && isGameOver ? `<button id="btn-rematch" class="primary-btn">↻ ${escapeHtml(app.t('rematchBtn'))}</button>` : ''}
         </div>
       </aside>
@@ -1190,13 +1654,16 @@ function renderTutorialBanner() {
 
 function renderContextualBanner() {
   if (app.aiThinking && app.aiProgress) {
-    return `<div class="status-banner">⏳ ${escapeHtml(app.t('callFriendWorking', { depth: app.aiProgress.depth }))}</div>`;
+    const key = app.activeWorkerPurpose === 'aiCallFriendMove' ? 'aiCallFriendWorking' : 'callFriendWorking';
+    const side = app.activeWorkerColor ? sideDisplayName(app.activeWorkerColor) : '';
+    return `<div class="status-banner">⏳ ${escapeHtml(app.t(key, { depth: app.aiProgress.depth, side }))}</div>`;
   }
   if (app.aiSuggestion) {
+    const isAiPreview = app.mode === 'aivsai' || (app.mode === 'solo' && app.state.turn !== app.localColor);
     return `
       <div class="status-banner">
         <span>📞 ${escapeHtml(app.t('callFriendResult', { depth: app.aiSuggestion.depth, move: app.aiSuggestion.label }))}</span>
-        <button id="btn-apply-advice" class="primary-btn" style="padding:6px 12px;font-size:0.78rem;">${escapeHtml(app.t('callFriendApply'))}</button>
+        ${!isAiPreview ? `<button id="btn-apply-advice" class="primary-btn" style="padding:6px 12px;font-size:0.78rem;">${escapeHtml(app.t('callFriendApply'))}</button>` : ''}
       </div>
     `;
   }
@@ -1221,6 +1688,14 @@ function renderContextualBanner() {
   if (app.statusNotice) {
     return `<div class="status-banner ${app.statusNotice.tone || ''}">${escapeHtml(app.statusNotice.text)}</div>`;
   }
+  const lastLog = app.state.history[app.state.history.length - 1];
+  if (lastLog && (app.mode === 'aivsai' || (app.mode === 'solo' && lastLog.turn !== app.localColor))) {
+    return `
+      <div class="status-banner last-move-banner">
+        <span>🤖 ${escapeHtml(app.t('lastMoveBanner', { side: sideDisplayName(lastLog.turn), move: lastLog.notation }))}</span>
+      </div>
+    `;
+  }
   return '';
 }
 
@@ -1232,16 +1707,17 @@ function renderGameOverCard(canContest) {
     s.status === 'penalty_win' ? 'penaltyWinTitle' : 'resignTitle';
   const resultText =
     s.winner === 'draw' ? app.t('drawText') :
+    app.mode === 'aivsai' ? app.t(s.winner === 'w' ? 'aiWhiteWon' : 'aiBlackWon') :
     s.winner === app.localColor ? app.t('youWon') : app.t('youLost');
 
   return `
-    <div class="status-banner ${s.winner === app.localColor ? '' : 'danger'}" style="flex-direction:column;align-items:flex-start;">
+    <div class="status-banner ${app.mode === 'aivsai' || s.winner === app.localColor ? '' : 'danger'}" style="flex-direction:column;align-items:flex-start;">
       <div style="font-size:1.05rem;font-weight:800;">${escapeHtml(app.t(titleKey))} — ${escapeHtml(resultText)}</div>
       ${canContest ? `
         <div style="font-size:0.84rem;">${escapeHtml(app.t('contestCheckmateHint'))}</div>
         <button id="btn-contest-mate" class="primary-btn">🔨 ${escapeHtml(app.t('lifelines.contest.name'))}</button>
       ` : ''}
-      ${s.status === 'stalemate' ? `
+      ${s.status === 'stalemate' && app.mode !== 'aivsai' ? `
         <button id="btn-settle-penalty" class="primary-btn">🎯 ${escapeHtml(app.t('settlePenaltyBtn'))}</button>
       ` : ''}
     </div>
@@ -1252,6 +1728,7 @@ function renderBoardGrid(flipped) {
   const board = app.state.board;
   const mud = computeMudGrid(board);
   const last = app.state.lastMove;
+  const hidden = app.moveAnim?.hiddenSquares;
   const rows = flipped ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
   const cols = flipped ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
 
@@ -1293,24 +1770,22 @@ function renderBoardGrid(flipped) {
       const isLight = (r + c) % 2 === 0;
       const piece = board[r][c];
       const isSel = app.selectedSquare && app.selectedSquare.r === r && app.selectedSquare.c === c;
-      const isLast = last && (
-        (last.from && last.from.r === r && last.from.c === c) ||
-        (last.to && last.to.r === r && last.to.c === c) ||
-        (last.target && last.target.r === r && last.target.c === c)
-      );
+      const isLastFrom = last && last.from && last.from.r === r && last.from.c === c;
+      const isLastTo = last && ((last.to && last.to.r === r && last.to.c === c) || (last.target && last.target.r === r && last.target.c === c));
       const isMuddy = mud[r][c];
       const isFrozen = piece && piece.frozenTurns > 0;
+      const isAnimHidden = Boolean(hidden && hidden.has(`${r},${c}`));
       const marker = moveSet.get(`${r},${c}`);
       const isChainWarn = chainWarnSet.has(`${r},${c}`) && marker !== 'electric';
       const tutPulse = app.mode === 'tutorial' && app.tutorialSpec?.highlightSquares?.some((s) => s.r === r && s.c === c);
 
       html += `
-        <div class="sq ${isLight ? 'light' : 'dark'} ${isSel ? 'selected' : ''} ${isLast ? 'last-move' : ''} ${isMuddy ? 'muddy' : ''} ${isFrozen ? 'frozen-cell' : ''}" data-r="${r}" data-c="${c}" role="gridcell">
+        <div class="sq ${isLight ? 'light' : 'dark'} ${isSel ? 'selected' : ''} ${isLastFrom ? 'last-move last-move-from' : ''} ${isLastTo ? 'last-move last-move-to' : ''} ${isMuddy ? 'muddy' : ''} ${isFrozen ? 'frozen-cell' : ''}" data-r="${r}" data-c="${c}" role="gridcell">
           ${ci === 0 ? `<span class="sq-coord-rank">${8 - r}</span>` : ''}
           ${ri === 7 ? `<span class="sq-coord-file">${'abcdefgh'[c]}</span>` : ''}
           ${isMuddy ? '<span class="mud-badge" title="Mud">💧</span>' : ''}
           ${piece ? `
-            <div class="piece-wrap ${isFrozen ? 'frozen' : ''}" title="${escapeHtml(app.t(`pieces.${piece.type}.name`))} — ${piece.hp}/${piece.maxHp} HP${isMuddy ? ' · ' + app.t('muddyBadge') : ''}${isFrozen ? ' · ' + app.t('frozenBadge') : ''}">
+            <div class="piece-wrap ${isFrozen ? 'frozen' : ''} ${isAnimHidden ? 'anim-hidden' : ''}" title="${escapeHtml(app.t(`pieces.${piece.type}.name`))} — ${piece.hp}/${piece.maxHp} HP${isMuddy ? ' · ' + app.t('muddyBadge') : ''}${isFrozen ? ' · ' + app.t('frozenBadge') : ''}">
               ${renderPieceSvg(piece.type, piece.color)}
               ${renderHpBar(piece.hp, piece.maxHp)}
             </div>
@@ -1329,6 +1804,86 @@ function renderBoardGrid(flipped) {
   }
   html += '</div>';
   return html;
+}
+
+function renderBoardAnimLayer(flipped) {
+  const anim = app.moveAnim;
+  if (!anim) return '';
+  const elapsed = Math.max(0, Math.round(performance.now() - anim.startTime));
+  if (elapsed >= anim.duration) return '';
+
+  const toGrid = (pos) => ({
+    col: flipped ? 7 - pos.c : pos.c,
+    row: flipped ? 7 - pos.r : pos.r,
+  });
+
+  let html = '';
+
+  for (const v of anim.fadingVictims) {
+    const g = toGrid(v.at);
+    html += `
+      <div class="anim-piece-cell anim-victim" style="left:${g.col * 12.5}%;top:${g.row * 12.5}%;--anim-dur:${anim.duration}ms;animation-delay:-${elapsed}ms;">
+        <div class="piece-wrap">${renderPieceSvg(v.piece.type, v.piece.color)}</div>
+      </div>
+    `;
+  }
+
+  for (const mv of anim.movers) {
+    const toG = toGrid(mv.to);
+    if (mv.isDeploy) {
+      const fromOffY = (mv.piece.color === 'b') !== flipped ? '-110%' : '110%';
+      html += `
+        <div class="anim-piece-cell" style="left:${toG.col * 12.5}%;top:${toG.row * 12.5}%;">
+          <div class="deploy-halo" style="--anim-dur:${anim.duration}ms;animation-delay:-${elapsed}ms;"></div>
+          <div class="piece-wrap anim-deploy-drop" style="--drop-y:${fromOffY};--anim-dur:${anim.duration}ms;animation-delay:-${elapsed}ms;">
+            ${renderPieceSvg(mv.piece.type, mv.piece.color)}
+            ${renderHpBar(mv.piece.hp, mv.piece.maxHp)}
+          </div>
+        </div>
+      `;
+    } else {
+      const fromG = toGrid(mv.from);
+      const dxPct = (fromG.col - toG.col) * 100;
+      const dyPct = (fromG.row - toG.row) * 100;
+      const innerAnim = mv.isJump ? 'anim-jump-arc' : 'anim-lift';
+      html += `
+        <div class="anim-piece-cell anim-glide" style="left:${toG.col * 12.5}%;top:${toG.row * 12.5}%;--from-x:${dxPct}%;--from-y:${dyPct}%;--anim-dur:${anim.duration}ms;animation-delay:-${elapsed}ms;">
+          <div class="piece-wrap ${innerAnim}" style="--anim-dur:${anim.duration}ms;animation-delay:-${elapsed}ms;">
+            ${renderPieceSvg(mv.piece.type, mv.piece.color)}
+            ${renderHpBar(mv.piece.hp, mv.piece.maxHp)}
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  for (const bp of anim.bumpers) {
+    const fromG = toGrid(bp.from);
+    const tG = toGrid(bp.toward);
+    const bx = (tG.col - fromG.col) * bp.ratio * 100;
+    const by = (tG.row - fromG.row) * bp.ratio * 100;
+    html += `
+      <div class="anim-piece-cell anim-bump" style="left:${fromG.col * 12.5}%;top:${fromG.row * 12.5}%;--bump-x:${bx}%;--bump-y:${by}%;--anim-dur:${anim.duration}ms;animation-delay:-${elapsed}ms;">
+        <div class="piece-wrap">
+          ${renderPieceSvg(bp.piece.type, bp.piece.color)}
+        </div>
+      </div>
+    `;
+  }
+
+  if (anim.projectile && anim.projectile.type === 'fire') {
+    const fromG = toGrid(anim.projectile.from);
+    const toG = toGrid(anim.projectile.to);
+    const fx = (fromG.col - toG.col) * 100;
+    const fy = (fromG.row - toG.row) * 100;
+    html += `
+      <div class="anim-piece-cell anim-glide" style="left:${toG.col * 12.5}%;top:${toG.row * 12.5}%;--from-x:${fx}%;--from-y:${fy}%;--anim-dur:${anim.duration}ms;animation-delay:-${elapsed}ms;">
+        <div class="fireball-orb" style="--anim-dur:${anim.duration}ms;animation-delay:-${elapsed}ms;"></div>
+      </div>
+    `;
+  }
+
+  return `<div class="board-anim-layer" aria-hidden="true">${html}</div>`;
 }
 
 function renderHpBar(hp, maxHp) {
@@ -1361,6 +1916,34 @@ function renderBoardVfxSvg(flipped) {
 
   let inner = '';
 
+  // Subtle last-move trajectory indicator when no AI suggestion arrow is showing
+  const last = app.state.lastMove;
+  if (last && !app.aiSuggestion?.move && !app.vfxBeam) {
+    if (last.kind === 'graveler_push' && last.target && last.to) {
+      const a = toXY(last.target);
+      const b = toXY(last.to);
+      inner += `
+        <defs>
+          <marker id="lastMoveArrow" markerWidth="4.5" markerHeight="4.5" refX="3.2" refY="2.25" orient="auto">
+            <polygon points="0,0 4.5,2.25 0,4.5" fill="rgba(250,204,21,0.72)"/>
+          </marker>
+        </defs>
+        <line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="rgba(245,158,11,0.62)" stroke-width="1.25" stroke-dasharray="2.2 1.4" marker-end="url(#lastMoveArrow)"/>
+      `;
+    } else if (last.from && (last.to || last.target)) {
+      const a = toXY(last.from);
+      const b = toXY(last.to || last.target);
+      inner += `
+        <defs>
+          <marker id="lastMoveArrow" markerWidth="4.5" markerHeight="4.5" refX="3.2" refY="2.25" orient="auto">
+            <polygon points="0,0 4.5,2.25 0,4.5" fill="rgba(250,204,21,0.65)"/>
+          </marker>
+        </defs>
+        <line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="rgba(250,204,21,0.52)" stroke-width="1.15" stroke-linecap="round" marker-end="url(#lastMoveArrow)"/>
+      `;
+    }
+  }
+
   // AI suggestion gold arrow
   if (app.aiSuggestion?.move) {
     const m = app.aiSuggestion.move;
@@ -1381,7 +1964,7 @@ function renderBoardVfxSvg(flipped) {
     }
   }
 
-  // Active lightning / fire VFX beam
+  // Active lightning / fire / push VFX beam
   if (app.vfxBeam) {
     const a = toXY(app.vfxBeam.from);
     const b = toXY(app.vfxBeam.target);
@@ -1405,6 +1988,17 @@ function renderBoardVfxSvg(flipped) {
       const cy = Math.min(a.y, b.y) - 10;
       inner += `<path d="M ${a.x} ${a.y} Q ${cx} ${cy} ${b.x} ${b.y}" fill="none" stroke="#f97316" stroke-width="2.1" stroke-linecap="round"/>`;
       inner += `<circle cx="${b.x}" cy="${b.y}" r="5.5" fill="rgba(249,115,22,0.45)" stroke="#fde047" stroke-width="1.1"/>`;
+    } else if (app.vfxBeam.type === 'push' && app.vfxBeam.to) {
+      const c = toXY(app.vfxBeam.to);
+      inner += `
+        <defs>
+          <marker id="pushArrow" markerWidth="5" markerHeight="5" refX="3.5" refY="2.5" orient="auto">
+            <polygon points="0,0 5,2.5 0,5" fill="#f59e0b"/>
+          </marker>
+        </defs>
+        <circle cx="${b.x}" cy="${b.y}" r="4.2" fill="rgba(245,158,11,0.24)" stroke="#f59e0b" stroke-width="1.0"/>
+        <line x1="${b.x}" y1="${b.y}" x2="${c.x}" y2="${c.y}" stroke="#f59e0b" stroke-width="1.8" stroke-linecap="round" marker-end="url(#pushArrow)"/>
+      `;
     }
   }
 
@@ -1591,7 +2185,7 @@ function renderPenaltyHud() {
           ${s.mode === 'practice'
             ? `<button id="btn-practice-again" class="primary-btn">${escapeHtml(app.t('penalty.practiceResetBtn'))}</button>
                <button id="btn-practice-close" class="secondary-btn">${escapeHtml(app.t('penalty.closePracticeBtn'))}</button>`
-            : s.mode === 'solo'
+            : (s.mode === 'solo' || s.mode === 'aivsai')
               ? `<button id="btn-penalty-continue" class="primary-btn">${escapeHtml(app.t('penalty.continueBtn'))}</button>`
               : ''
           }
@@ -1605,10 +2199,11 @@ function renderPenaltyHud() {
       if (app.mode === 'tutorial') advanceTutorial();
     });
   } else {
-    const isMy = s.mode === 'practice' || s.currentShooter === app.localColor;
+    const shooterIsAI = s.mode !== 'practice' && s.mode !== 'multiplayer' && isColorControlledByAI(s.currentShooter);
+    const isMy = s.mode === 'practice' || (!shooterIsAI && s.currentShooter === app.localColor);
     foot.innerHTML = `
       <div class="penalty-footer">
-        <span>${escapeHtml(app.penaltyMessage || (isMy ? app.t('penalty.dragHint') : app.t('penalty.waitingShooter')))}</span>
+        <span>${escapeHtml(app.penaltyMessage || (isMy ? app.t('penalty.dragHint') : shooterIsAI ? app.t('penalty.aiAiming') : app.t('penalty.waitingShooter')))}</span>
       </div>
     `;
   }
@@ -1637,6 +2232,9 @@ function bindDomEvents() {
 
   document.getElementById('btn-menu')?.addEventListener('click', () => {
     disconnectWs();
+    cancelPendingAI();
+    clearMoveAnimation();
+    closePenaltyModal();
     app.screen = 'menu';
     app.mode = null;
     render();
@@ -1651,6 +2249,7 @@ function bindDomEvents() {
   });
 
   document.getElementById('btn-start-solo')?.addEventListener('click', startSoloGame);
+  document.getElementById('btn-start-aivsai')?.addEventListener('click', startAiVsAiGame);
   document.getElementById('btn-start-tutorial')?.addEventListener('click', () => startTutorial(0));
   document.getElementById('btn-create-room')?.addEventListener('click', createOnlineRoom);
   document.getElementById('btn-join-room')?.addEventListener('click', () => {
@@ -1659,6 +2258,29 @@ function bindDomEvents() {
   });
   document.getElementById('btn-practice-penalty')?.addEventListener('click', () => {
     openLocalPenalty('practice', 'w', true);
+  });
+
+  // Watch AI vs AI spectator controls
+  document.getElementById('btn-aivsai-toggle')?.addEventListener('click', () => {
+    app.aivsaiPaused = !app.aivsaiPaused;
+    if (app.aivsaiPaused) {
+      cancelPendingAI();
+      render();
+    } else {
+      render();
+      maybeScheduleNextAI(350);
+    }
+  });
+  document.getElementById('btn-aivsai-step')?.addEventListener('click', () => {
+    if (!app.aivsaiPaused || app.aiThinking) return;
+    app.aivsaiStepOnce = true;
+    maybeScheduleNextAI(60);
+  });
+  document.querySelectorAll('[data-aivsai-delay]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      app.aivsaiDelayMs = Number(btn.dataset.aivsaiDelay) || 2500;
+      render();
+    });
   });
 
   document.querySelectorAll('[data-open-help-pokemon]').forEach((el) => {
@@ -1761,6 +2383,7 @@ function bindDomEvents() {
 
   // Resign / New Game / Rematch
   document.getElementById('btn-resign')?.addEventListener('click', () => {
+    cancelPendingAI();
     if (app.mode === 'multiplayer') {
       app.ws?.send(JSON.stringify({ type: 'resign' }));
     } else {
@@ -1770,7 +2393,10 @@ function bindDomEvents() {
       render();
     }
   });
-  document.getElementById('btn-new-game')?.addEventListener('click', startSoloGame);
+  document.getElementById('btn-new-game')?.addEventListener('click', () => {
+    if (app.mode === 'aivsai') startAiVsAiGame();
+    else startSoloGame();
+  });
   document.getElementById('btn-rematch')?.addEventListener('click', () => {
     app.ws?.send(JSON.stringify({ type: 'rematch' }));
   });
@@ -1778,6 +2404,8 @@ function bindDomEvents() {
   // Tutorial nav
   document.getElementById('btn-tut-next')?.addEventListener('click', () => advanceTutorial());
   document.getElementById('btn-tut-exit')?.addEventListener('click', () => {
+    cancelPendingAI();
+    clearMoveAnimation();
     app.screen = 'menu';
     app.mode = null;
     render();

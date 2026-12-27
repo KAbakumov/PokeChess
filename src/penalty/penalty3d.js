@@ -573,6 +573,7 @@ export class Penalty3D {
     this.activeShotPawnIdx = -1;
     this.slideTimer = 0;
     this.replayRemote = false;
+    this.aiShotScheduled = false;
 
     this.pawns = [];
     this.king = null;
@@ -915,6 +916,7 @@ export class Penalty3D {
     this.dragging = false;
     this.dragPawn = null;
     this.physicsAccum = 0;
+    this.aiShotScheduled = false;
 
     if (!this.useFallback2D && this.scene) {
       for (const p of this.pawns) {
@@ -1046,6 +1048,7 @@ export class Penalty3D {
     this.physicsAccum = 0;
     this.replayRemote = isRemote;
     this.canShoot = false;
+    this.aiShotScheduled = false;
     if (this.aimGroup) this.aimGroup.visible = false;
     if (this.hoverMarker) this.hoverMarker.visible = false;
     playClack(0.9);
@@ -1071,7 +1074,7 @@ export class Penalty3D {
    * and fair human-like angular variance & touch-point precision.
    */
   scheduleAIShot() {
-    if (this.disposed) return;
+    if (this.disposed || this.aiShotScheduled) return;
     // Restore any unused pawn accidentally knocked off board before choosing
     for (const p of this.pawns) {
       if (!p.used && p.offBoard) this.standUpUnusedPawn(p);
@@ -1079,7 +1082,9 @@ export class Penalty3D {
     const shot = computeAIShot(this.pawns, this.king);
     if (!shot) return;
 
+    this.aiShotScheduled = true;
     setTimeout(() => {
+      this.aiShotScheduled = false;
       if (this.disposed || this.phase !== 'idle') return;
       this.firePawn(shot.pawnIndex, shot.vx, shot.vz, {
         isRemote: false,
