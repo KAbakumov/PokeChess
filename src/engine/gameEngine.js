@@ -299,10 +299,48 @@ export function isSquareAttacked(state, targetR, targetC, attackerColor, targetH
   return false;
 }
 
+function isKingThreatenedByGravelerPush(state, kingR, kingC, kingHp, attackerColor, mud) {
+  const board = state.board;
+  let hasAdjGraveler = false;
+  for (const [dr, dc] of DIRS_8) {
+    const gr = kingR + dr;
+    const gc = kingC + dc;
+    if (!inBounds(gr, gc)) continue;
+    const gp = board[gr][gc];
+    if (gp && gp.color === attackerColor && gp.type === 'graveler' && gp.frozenTurns <= 0) {
+      hasAdjGraveler = true;
+      break;
+    }
+  }
+  if (!hasAdjGraveler) return false;
+
+  const kingPiece = board[kingR][kingC];
+  for (const [dr, dc] of DIRS_8) {
+    const destR = kingR + dr;
+    const destC = kingC + dc;
+    if (!inBounds(destR, destC) || board[destR][destC]) continue;
+    // Temporarily relocate the King so X-ray rays and Pikachu chains evaluate accurately
+    board[kingR][kingC] = null;
+    board[destR][destC] = kingPiece;
+    let attacked = false;
+    try {
+      attacked = isSquareAttacked(state, destR, destC, attackerColor, kingHp, mud);
+    } finally {
+      board[destR][destC] = null;
+      board[kingR][kingC] = kingPiece;
+    }
+    if (attacked) return true;
+  }
+  return false;
+}
+
 export function isKingInCheck(state, color, mudGrid = null) {
   const k = findKing(state.board, color);
   if (!k) return true;
-  return isSquareAttacked(state, k.r, k.c, oppositeColor(color), k.piece.hp, mudGrid);
+  const opp = oppositeColor(color);
+  const mud = mudGrid || computeMudGrid(state.board);
+  if (isSquareAttacked(state, k.r, k.c, opp, k.piece.hp, mud)) return true;
+  return isKingThreatenedByGravelerPush(state, k.r, k.c, k.piece.hp, opp, mud);
 }
 
 /**
@@ -410,7 +448,7 @@ export function generatePiecePseudoMoves(state, r, c, mudGrid = null) {
       }
     }
     // Castling (only if not in mud, king hasn't moved, not currently in check)
-    if (!inMud && !p.hasMoved && !isSquareAttacked(state, r, c, opp, p.hp, mud)) {
+    if (!inMud && !p.hasMoved && !isKingInCheck(state, color, mud)) {
       const homeRow = color === 'w' ? 7 : 0;
       if (r === homeRow && c === 4) {
         const canK = color === 'w' ? state.castling.wK : state.castling.bK;

@@ -1,6 +1,5 @@
 import express from 'express';
 import http from 'http';
-import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -12,15 +11,19 @@ import {
   createInitialState,
   oppositeColor,
   resolveContestResult,
-  serializeStatePublic,
 } from './src/engine/gameEngine.js';
+import { createRoomStore } from './src/server/roomStore.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 8080;
 const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
-const SIGN_SECRET = process.env.ROOM_SECRET || crypto.randomBytes(32).toString('hex');
+
+const store = createRoomStore({
+  isOpenWs: (ws) => Boolean(ws && ws.readyState === WebSocket.OPEN),
+});
+const { rooms } = store;
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
@@ -54,42 +57,6 @@ app.get('*', (_req, res) => {
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
 
-/**
- * Room store. Games have no time limit; snapshots are also HMAC-signed and sent to
- * clients so even if the server restarts, a returning pair can seamlessly rehydrate.
- */
-const rooms = new Map();
-
-function generateRoomCode() {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let code = '';
-  for (let i = 0; i < 6; i++) {
-    code += alphabet[crypto.randomInt(0, alphabet.length)];
-  }
-  return rooms.has(code) ? generateRoomCode() : code;
-}
-
-function generateToken() {
-  return crypto.randomBytes(16).toString('hex');
-}
-
-function signSnapshot(payload) {
-  const json = JSON.stringify(payload);
-  const sig = crypto.createHmac('sha256', SIGN_SECRET).update(json).digest('hex');
-  return { json, sig };
-}
-
-function verifySnapshot(snapshot) {
-  if (!snapshot || typeof snapshot.json !== 'string' || typeof snapshot.sig !== 'string') return null;
-  const expected = crypto.createHmac('sha256', SIGN_SECRET).update(snapshot.json).digest('hex');
-  if (!crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(snapshot.sig))) return null;
-  try {
-    return JSON.parse(snapshot.json);
-  } catch {
-    return null;
-  }
-}
-
 function send(ws, msg) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
@@ -104,28 +71,7 @@ function broadcast(room, msg) {
 }
 
 function getRoomPayload(room) {
-  const statePublic = serializeStatePublic(room.state);
-  const presence = {
-    w: Boolean(room.players.w && room.players.w.ws && room.players.w.ws.readyState === WebSocket.OPEN),
-    b: Boolean(room.players.b && room.players.b.ws && room.players.b.ws.readyState === WebSocket.OPEN),
-    wJoined: Boolean(room.players.w),
-    bJoined: Boolean(room.players.b),
-  };
-  const snapshot = signSnapshot({
-    code: room.code,
-    state: statePublic,
-    hasPreSnap: Boolean(room.state.preLastMoveSnapshot),
-  });
-  return {
-    type: 'room_state',
-    roomCode: room.code,
-    state: statePublic,
-    presence,
-    penalty: room.penalty,
-    penaltyOffer: room.penaltyOffer,
-    canOfferSettlement: canOfferPenaltySettlement(room.state),
-    snapshot,
-  };
+  return store.getRoomPayload(room);
 }
 
 function randomKingX() {
@@ -280,101 +226,44 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'create_room') {
-      const code = generateRoomCode();
-      const token = generateToken();
-      const room = {
-        code,
-        state: createInitialState(),
-        players: {
-          w: { token, ws },
-          b: null,
-        },
-        penalty: null,
-        penaltyOffer: null,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-      rooms.set(code, room);
+      const { room, color, token } = store.createRoom(ws);
       boundRoom = room;
-      boundColor = 'w';
-      send(ws, { type: 'room_joined', roomCode: code, color: 'w', playerToken: token });
+      boundColor = color;
+      send(ws, { type: 'room_joined', roomCode: room.code, color, playerToken: token, reclaimed: false });
       broadcast(room, getRoomPayload(room));
       return;
     }
 
     if (msg.type === 'join_room') {
-      const code = String(msg.roomCode || '').trim().toUpperCase();
-      if (!code || code.length < 4) {
-        send(ws, { type: 'error', code: 'ROOM_NOT_FOUND' });
+      const joined = store.joinRoom({
+        roomCode: msg.roomCode,
+        playerToken: msg.playerToken,
+        snapshot: msg.snapshot,
+        ws,
+      });
+      if (!joined.ok) {
+        send(ws, { type: 'error', code: joined.code });
         return;
       }
-
-      let room = rooms.get(code);
-      if (!room && msg.snapshot) {
-        const verified = verifySnapshot(msg.snapshot);
-        if (verified && verified.code === code && verified.state) {
-          room = {
-            code,
-            state: verified.state,
-            players: { w: null, b: null },
-            penalty: null,
-            penaltyOffer: null,
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-          };
-          rooms.set(code, room);
-        }
+      if (joined.replacedWs && joined.replacedWs !== ws) {
+        try { joined.replacedWs.close(4000, 'Reconnected from another tab'); } catch {}
       }
-
-      if (!room) {
-        send(ws, { type: 'error', code: 'ROOM_NOT_FOUND' });
-        return;
-      }
-
-      const providedToken = msg.playerToken;
-      if (providedToken && room.players.w && room.players.w.token === providedToken) {
-        room.players.w.ws = ws;
-        boundRoom = room;
-        boundColor = 'w';
-        send(ws, { type: 'room_joined', roomCode: code, color: 'w', playerToken: providedToken });
-        broadcast(room, getRoomPayload(room));
-        return;
-      }
-      if (providedToken && room.players.b && room.players.b.token === providedToken) {
-        room.players.b.ws = ws;
-        boundRoom = room;
-        boundColor = 'b';
-        send(ws, { type: 'room_joined', roomCode: code, color: 'b', playerToken: providedToken });
-        broadcast(room, getRoomPayload(room));
-        return;
-      }
-
-      // Join open seat
-      if (!room.players.w) {
-        const token = generateToken();
-        room.players.w = { token, ws };
-        boundRoom = room;
-        boundColor = 'w';
-        send(ws, { type: 'room_joined', roomCode: code, color: 'w', playerToken: token });
-        broadcast(room, getRoomPayload(room));
-        return;
-      }
-      if (!room.players.b) {
-        const token = generateToken();
-        room.players.b = { token, ws };
-        boundRoom = room;
-        boundColor = 'b';
-        send(ws, { type: 'room_joined', roomCode: code, color: 'b', playerToken: token });
-        broadcast(room, getRoomPayload(room));
-        return;
-      }
-
-      send(ws, { type: 'error', code: 'ROOM_FULL' });
+      boundRoom = joined.room;
+      boundColor = joined.color;
+      send(ws, {
+        type: 'room_joined',
+        roomCode: joined.room.code,
+        color: joined.color,
+        playerToken: joined.token,
+        reclaimed: Boolean(joined.reclaimed),
+      });
+      broadcast(joined.room, getRoomPayload(joined.room));
       return;
     }
 
     if (!boundRoom || !boundColor) return;
     boundRoom.updatedAt = Date.now();
+    store.schedulePersist();
 
     if (msg.type === 'make_move') {
       if (boundRoom.penalty) {
@@ -546,23 +435,30 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
-    if (boundRoom && boundColor && boundRoom.players[boundColor]?.ws === ws) {
-      boundRoom.players[boundColor].ws = null;
+    if (store.handleDisconnect(boundRoom, boundColor, ws)) {
       broadcast(boundRoom, getRoomPayload(boundRoom));
     }
   });
 });
 
-// 25s ping/pong keepalive for Cloud Run WebSockets
+// 15s ping/pong keepalive so closed mobile/Telegram tabs release seats promptly
 const pingTimer = setInterval(() => {
   wss.clients.forEach((ws) => {
     if (ws.isAlive === false) return ws.terminate();
     ws.isAlive = false;
     ws.ping();
   });
-}, 25000);
+}, 15000);
 
 wss.on('close', () => clearInterval(pingTimer));
+
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    store.persistNow();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1500).unref();
+  });
+}
 
 server.listen(PORT, HOST, () => {
   console.log(`PokéChess Arena listening at http://localhost:${PORT}`);

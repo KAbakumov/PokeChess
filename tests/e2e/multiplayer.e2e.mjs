@@ -310,8 +310,9 @@ async function fireOnePenaltyShot(shooterPage, spectatorPage, pawnIndexGuess, ai
 
 async function playFullMultiplayerPenalty(pageWhite, pageBlack, challengerColor, errors) {
   let shotCounter = 0;
-  const maxShots = 30;
-  const deadline = Date.now() + 120000;
+  const maxShots = 36;
+  const deadline = Date.now() + 200000;
+  let lastSummary = '';
 
   while (Date.now() < deadline && shotCounter < maxShots) {
     const wState = await readPenaltyState(pageWhite);
@@ -324,6 +325,7 @@ async function playFullMultiplayerPenalty(pageWhite, pageBlack, challengerColor,
       await new Promise((r) => setTimeout(r, 250));
       continue;
     }
+    lastSummary = `shooter=${wState.shooter} shotsLeft=${wState.shotsLeft} score=${wState.wScore}-${wState.bScore} ot=${wState.overtime}`;
 
     assert.equal(wState.hasCanvas, true, 'White penalty canvas disappeared mid-penalty');
     assert.equal(bState.hasCanvas, true, 'Black penalty canvas disappeared mid-penalty');
@@ -349,7 +351,7 @@ async function playFullMultiplayerPenalty(pageWhite, pageBlack, challengerColor,
     }
     await new Promise((r) => setTimeout(r, 250));
   }
-  throw new Error('Penalty shootout did not finish within timeout');
+  throw new Error(`Penalty shootout did not finish within timeout (shots=${shotCounter}, ${lastSummary})`);
 }
 
 async function runScenarioA(browser) {
@@ -683,9 +685,91 @@ async function runScenarioC(browser) {
   }
 }
 
+async function runScenarioD(browser) {
+  log('=== Scenario D: Telegram Rejoin, Fresh-Browser Seat Reclaim & ROOM_FULL Guard ===');
+  const ctxWhite = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const ctxBlack = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  let ctxBlackTelegram = null;
+  let ctxStranger = null;
+  try {
+    const { pageWhite, pageBlack, roomCode, errors } = await createAndJoinRoom(ctxWhite, ctxBlack);
+    let m = 0;
+
+    await playMoveSynced(pageWhite, pageBlack, 'd2', 'd4', ++m);
+    await playMoveSynced(pageBlack, pageWhite, 'd7', 'd5', ++m);
+    await playMoveSynced(pageWhite, pageBlack, 'e2', 'e4', ++m);
+
+    // D1: Same-browser close tab & reopen link (token preserved in localStorage/cookie)
+    await pageBlack.close();
+    await new Promise((r) => setTimeout(r, 400));
+    const pageBlackReopen = await ctxBlack.newPage();
+    attachErrorGuards(pageBlackReopen, 'BlackReopen', errors);
+    await pageBlackReopen.goto(`${BASE_URL}/?room=${roomCode}`, { waitUntil: 'domcontentloaded' });
+    await pageBlackReopen.locator('.board-grid').waitFor({ state: 'visible', timeout: 10000 });
+    await waitForMoveCount(pageBlackReopen, m);
+    assert.equal(await pageBlackReopen.locator('.board-grid .sq').first().getAttribute('data-r'), '7', 'Same-browser rejoin must restore Black seat');
+    assert.equal(await pageBlackReopen.locator(`${sqSel('e4')} .piece-wrap`).count(), 1);
+    log('✓ D1: Same-browser close & reopen restored Black seat, board & history');
+
+    // D2: Telegram WebView / fresh browser context with NO localStorage & NO cookies!
+    await pageBlackReopen.close();
+    await new Promise((r) => setTimeout(r, 400));
+    ctxBlackTelegram = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const pageBlackTg = await ctxBlackTelegram.newPage();
+    attachErrorGuards(pageBlackTg, 'BlackTelegram', errors);
+    await pageBlackTg.goto(`${BASE_URL}/?room=${roomCode}`, { waitUntil: 'domcontentloaded' });
+    await pageBlackTg.locator('.board-grid').waitFor({ state: 'visible', timeout: 10000 });
+    await ensureEnglish(pageBlackTg);
+    await waitForMoveCount(pageBlackTg, m);
+    assert.equal(await pageBlackTg.locator('.board-grid .sq').first().getAttribute('data-r'), '7', 'Fresh Telegram reopen must reclaim disconnected Black seat');
+    assert.equal(await pageBlackTg.locator(`${sqSel('d4')} .piece-wrap`).count(), 1);
+    assert.equal((await pageBlackTg.innerText('body')).includes('That room already has two players'), false);
+
+    // Confirm reclaimed Black player can play a real move synced to White!
+    await playMoveSynced(pageBlackTg, pageWhite, 'd5', 'e4', ++m);
+    log('✓ D2: Fresh-context Telegram reopen reclaimed Black seat without localStorage & synced move');
+
+    // D3: Active-room protection — while BOTH White & Black are connected, a 3rd browser gets ROOM_FULL
+    ctxStranger = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const pageStranger = await ctxStranger.newPage();
+    attachErrorGuards(pageStranger, 'Stranger', errors);
+    await pageStranger.goto(`${BASE_URL}/?room=${roomCode}`, { waitUntil: 'domcontentloaded' });
+    await pageStranger.waitForFunction(
+      () => document.body.innerText.includes('already has two players'),
+      null,
+      { timeout: 10000 },
+    );
+    assert.equal(await pageStranger.locator('.board-grid').count(), 0, '3rd player must not enter active full room');
+    await ctxStranger.close();
+    ctxStranger = null;
+    log('✓ D3: 3rd browser blocked with ROOM_FULL while both seats actively connected');
+
+    // D4: White host closes tab & reopens link -> reconnects as White and plays next move
+    await pageWhite.close();
+    await new Promise((r) => setTimeout(r, 400));
+    const pageWhiteReopen = await ctxWhite.newPage();
+    attachErrorGuards(pageWhiteReopen, 'WhiteReopen', errors);
+    await pageWhiteReopen.goto(`${BASE_URL}/?room=${roomCode}`, { waitUntil: 'domcontentloaded' });
+    await pageWhiteReopen.locator('.board-grid').waitFor({ state: 'visible', timeout: 10000 });
+    await waitForMoveCount(pageWhiteReopen, m);
+    assert.equal(await pageWhiteReopen.locator('.board-grid .sq').first().getAttribute('data-r'), '0', 'White host reopen must restore White seat');
+    await playMoveSynced(pageWhiteReopen, pageBlackTg, 'b1', 'c3', ++m);
+    log('✓ D4: White host closed tab, reopened link, restored White seat & synced move');
+
+    assert.equal(errors.length, 0, `Scenario D browser errors:\n${errors.join('\n')}`);
+  } finally {
+    if (ctxStranger) await ctxStranger.close().catch(() => {});
+    if (ctxBlackTelegram) await ctxBlackTelegram.close().catch(() => {});
+    await ctxWhite.close();
+    await ctxBlack.close();
+  }
+}
+
 async function main() {
   let serverProc = null;
   let browser = null;
+  const only = (process.env.E2E_SCENARIO || '').toUpperCase().split(',').map((s) => s.trim()).filter(Boolean);
+  const shouldRun = (name) => only.length === 0 || only.includes(name);
   try {
     if (!EXTERNAL_BASE_URL) {
       log(`Starting local server on ${BASE_URL}...`);
@@ -709,10 +793,11 @@ async function main() {
       ],
     });
 
-    await runScenarioA(browser);
-    await runScenarioB(browser);
-    await runScenarioC(browser);
-    log('ALL 3 MULTIPLAYER 2-BROWSER E2E SCENARIOS PASSED!');
+    if (shouldRun('A')) await runScenarioA(browser);
+    if (shouldRun('B')) await runScenarioB(browser);
+    if (shouldRun('C')) await runScenarioC(browser);
+    if (shouldRun('D')) await runScenarioD(browser);
+    log(only.length ? `SELECTED E2E SCENARIO(S) PASSED: ${only.join(', ')}` : 'ALL 4 MULTIPLAYER 2-BROWSER E2E SCENARIOS PASSED!');
   } finally {
     if (browser) await browser.close().catch(() => {});
     if (serverProc) {

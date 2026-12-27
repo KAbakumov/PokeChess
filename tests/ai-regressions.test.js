@@ -261,7 +261,8 @@ describe('AI Stall, Deadline & Worker Protocol Regressions (43a3f6a Fixes)', () 
     }
 
     const totalElapsed = Date.now() - tStart;
-    assert.ok(plies >= 16, `Expected 16 plies, ran ${plies}`);
+    const endedLegally = ['checkmate', 'stalemate', 'penalty_win'].includes(s.status);
+    assert.ok(plies >= 16 || endedLegally, `Expected 16 plies or legal game end, ran ${plies} (status=${s.status})`);
     assert.ok(totalElapsed < 28000, `Expected 16-ply AIvAI < 28s, got ${totalElapsed}ms`);
     assert.ok(spentCount.w.fiftyFifty <= 1 && spentCount.b.fiftyFifty <= 1);
     assert.ok(spentCount.w.contest <= 1 && spentCount.b.contest <= 1);

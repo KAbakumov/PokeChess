@@ -700,49 +700,122 @@ function sendWs(payload) {
   return false;
 }
 
+function saveRoomToken(code, token) {
+  if (!code || !token) return;
+  try { localStorage.setItem(`pokechess_tok_${code}`, token); } catch {}
+  try {
+    document.cookie = `pokechess_tok_${code}=${encodeURIComponent(token)}; path=/; max-age=2592000; SameSite=Lax`;
+  } catch {}
+}
+
+function readRoomToken(code) {
+  if (!code) return null;
+  try {
+    const ls = localStorage.getItem(`pokechess_tok_${code}`);
+    if (ls) return ls;
+  } catch {}
+  try {
+    const prefix = `pokechess_tok_${code}=`;
+    const part = document.cookie.split('; ').find((row) => row.startsWith(prefix));
+    if (part) return decodeURIComponent(part.slice(prefix.length));
+  } catch {}
+  return null;
+}
+
+let wsReconnectAttempts = 0;
+let wsReconnectBlocked = false;
+let wsPingTimeout = null;
+
 function connectWs(onOpen) {
   if (app.ws && app.ws.readyState === WebSocket.OPEN) {
     onOpen();
     flushWsQueue();
     return;
   }
+  if (app.ws && app.ws.readyState === WebSocket.CONNECTING) {
+    app.wsPendingOnOpen = onOpen;
+    return;
+  }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
   app.ws = ws;
+  app.wsPendingOnOpen = onOpen;
   ws.onopen = () => {
     if (app.ws !== ws) return;
+    wsReconnectAttempts = 0;
     if (app.wsReconnectTimer) {
       clearTimeout(app.wsReconnectTimer);
       app.wsReconnectTimer = null;
     }
-    onOpen();
+    const cb = app.wsPendingOnOpen;
+    app.wsPendingOnOpen = null;
+    if (cb) cb();
     flushWsQueue();
   };
   ws.onmessage = (ev) => {
     if (app.ws !== ws) return;
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
+    if (msg.type === 'pong') {
+      if (wsPingTimeout) {
+        clearTimeout(wsPingTimeout);
+        wsPingTimeout = null;
+      }
+      return;
+    }
     handleWsMessage(msg);
   };
   ws.onclose = () => {
-    if (app.ws === ws && app.mode === 'multiplayer' && app.roomCode) {
+    if (wsPingTimeout) {
+      clearTimeout(wsPingTimeout);
+      wsPingTimeout = null;
+    }
+    if (app.ws === ws && app.mode === 'multiplayer' && app.roomCode && !wsReconnectBlocked) {
       app.ws = null;
       if (!app.wsReconnectTimer) {
+        const delays = [1000, 1500, 2500, 4000];
+        const delay = delays[Math.min(wsReconnectAttempts, delays.length - 1)];
+        wsReconnectAttempts += 1;
         app.wsReconnectTimer = setTimeout(() => {
           app.wsReconnectTimer = null;
-          if (app.mode === 'multiplayer' && app.roomCode && !app.ws) {
+          if (app.mode === 'multiplayer' && app.roomCode && !app.ws && !wsReconnectBlocked) {
             joinOnlineRoom(app.roomCode);
           }
-        }, 1500);
+        }, delay);
       }
     }
   };
 }
 
+function resumeMultiplayerConnection() {
+  if (app.mode !== 'multiplayer' || !app.roomCode || wsReconnectBlocked) return;
+  if (!app.ws || app.ws.readyState === WebSocket.CLOSED || app.ws.readyState === WebSocket.CLOSING) {
+    joinOnlineRoom(app.roomCode);
+    return;
+  }
+  if (app.ws.readyState === WebSocket.OPEN) {
+    try { app.ws.send(JSON.stringify({ type: 'ping' })); } catch {}
+    if (wsPingTimeout) clearTimeout(wsPingTimeout);
+    const activeWs = app.ws;
+    wsPingTimeout = setTimeout(() => {
+      wsPingTimeout = null;
+      if (app.ws === activeWs) {
+        try { activeWs.close(); } catch {}
+      }
+    }, 3500);
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') resumeMultiplayerConnection();
+});
+window.addEventListener('online', resumeMultiplayerConnection);
+
 function createOnlineRoom() {
   cancelPendingAI();
   clearMoveAnimation();
   app.wsQueue = [];
+  wsReconnectBlocked = false;
   connectWs(() => {
     app.mode = 'multiplayer';
     app.ws.send(JSON.stringify({ type: 'create_room' }));
@@ -754,10 +827,10 @@ function joinOnlineRoom(rawCode) {
   if (!code) return;
   cancelPendingAI();
   clearMoveAnimation();
-  let savedToken = null;
+  wsReconnectBlocked = false;
+  const savedToken = readRoomToken(code);
   let savedSnap = null;
   try {
-    savedToken = localStorage.getItem(`pokechess_tok_${code}`);
     const s = localStorage.getItem(`pokechess_snap_${code}`);
     if (s) savedSnap = JSON.parse(s);
   } catch {}
@@ -774,16 +847,21 @@ function joinOnlineRoom(rawCode) {
 
 function handleWsMessage(msg) {
   if (msg.type === 'room_joined') {
+    const wasAlreadyInRoom = app.roomCode === msg.roomCode;
     app.roomCode = msg.roomCode;
     app.localColor = msg.color;
     app.playerToken = msg.playerToken;
     app.screen = 'game';
+    wsReconnectBlocked = false;
+    saveRoomToken(msg.roomCode, msg.playerToken);
     try {
-      localStorage.setItem(`pokechess_tok_${msg.roomCode}`, msg.playerToken);
       const url = new URL(location.href);
       url.searchParams.set('room', msg.roomCode);
       history.replaceState({}, '', url);
     } catch {}
+    if (msg.reclaimed && !wasAlreadyInRoom) {
+      showToast(app.t('rejoinedMatch'), 2600);
+    }
     render();
     return;
   }
@@ -895,6 +973,9 @@ function handleWsMessage(msg) {
   }
 
   if (msg.type === 'error') {
+    if (msg.code === 'ROOM_NOT_FOUND' || msg.code === 'ROOM_FULL') {
+      wsReconnectBlocked = true;
+    }
     if (msg.code === 'LIFELINE_UNAVAILABLE' && app.advisorBusy) {
       app.advisorBusy = false;
       app.advisorProgress = null;
