@@ -1,6 +1,15 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { computeAIShot, simulateShotHeadless } from '../src/penalty/penalty3d.js';
+import {
+  PAWN_HOME_Z,
+  KING_HOME_Z,
+  appendExtraPawnSnapshot,
+  createInitialPawnsSnapshot,
+  findExtraPawnX,
+  resolveKingSpawnX,
+  sanitizePawnSnapshotList,
+} from '../src/penalty/suddenDeath.js';
 
 describe('3D Chapayev Penalty Physics & AI Aim', () => {
   it('keeps fired pawn on the board on moderate miss and leaves King upright without scoring', () => {
@@ -154,5 +163,74 @@ describe('3D Chapayev Penalty Physics & AI Aim', () => {
     assert.ok(left.pawn.yaw < 0 && right.pawn.yaw > 0, `Expected opposite yaw signs: left=${left.pawn.yaw}, right=${right.pawn.yaw}`);
     assert.ok(Math.abs(left.pawn.x + right.pawn.x) < 0.05);
     assert.ok(Math.abs(left.pawn.yaw + right.pawn.yaw) < 0.05);
+  });
+
+  it('sudden death: preserves all existing resting/toppled/off-board pawns and adds 1 fresh extra pawn per round', () => {
+    const reg = createInitialPawnsSnapshot(5);
+    assert.equal(reg.length, 5);
+    assert.deepEqual(reg.map((p) => p.x), [-2.8, -1.4, 0, 1.4, 2.8]);
+    assert.ok(reg.every((p) => p.used === false && p.z === PAWN_HOME_Z));
+
+    // Simulate end of regulation: all 5 fired, scattered poses including toppled & off-board
+    const afterReg = [
+      { idx: 0, homeX: -2.8, x: -2.1, y: 0, z: 0.4, yaw: 1.2, tiltAngle: 1.38, tiltDir: 0.4, rollAngle: 0.9, used: true, toppled: true, offBoard: false },
+      { idx: 1, homeX: -1.4, x: -1.1, y: 0, z: -2.2, yaw: 0.2, tiltAngle: 0, tiltDir: 0, rollAngle: 0, used: true, toppled: false, offBoard: false },
+      { idx: 2, homeX: 0, x: 0.05, y: 0, z: 3.18, yaw: 0.1, tiltAngle: 0, tiltDir: 0, rollAngle: 0, used: true, toppled: false, offBoard: false }, // blocks x=0!
+      { idx: 3, homeX: 1.4, x: 1.8, y: -0.5, z: -4.8, yaw: -0.5, tiltAngle: 1.38, tiltDir: -1.0, rollAngle: 2.1, used: true, toppled: true, offBoard: true },
+      { idx: 4, homeX: 2.8, x: 2.4, y: 0, z: 1.1, yaw: 0, tiltAngle: 0, tiltDir: 0, rollAngle: 0, used: true, toppled: false, offBoard: false },
+    ];
+
+    // Overtime Round 1 -> 6 pawns: original 5 preserved verbatim + 1 fresh extra pawn NOT overlapping x=0
+    const ot1 = appendExtraPawnSnapshot(afterReg);
+    assert.equal(ot1.length, 6);
+    assert.deepEqual(ot1.slice(0, 5), afterReg, 'All 5 regulation pawns must stay untouched with exact resting poses');
+    assert.equal(ot1[5].idx, 5);
+    assert.equal(ot1[5].used, false);
+    assert.equal(ot1[5].z, PAWN_HOME_Z);
+    assert.notEqual(ot1[5].x, 0, 'Extra pawn must avoid pawn blocking x=0');
+    assert.equal(ot1[5].x, -1.4);
+
+    // Overtime Round 2 -> mark pawn #5 used right where it is, append pawn #6 -> 7 pawns
+    ot1[5].used = true;
+    const ot2 = appendExtraPawnSnapshot(ot1);
+    assert.equal(ot2.length, 7);
+    assert.equal(ot2[5].used, true);
+    assert.equal(ot2[6].used, false);
+    assert.equal(ot2[6].idx, 6);
+    assert.equal(ot2[6].x, 1.4, 'Next extra pawn picks next clear starting-row slot');
+
+    // Off-board pawn at (0, 3.2) does NOT block spawning an extra pawn at x=0
+    const offBoardCenter = [{ idx: 0, x: 0, y: -0.5, z: 3.2, used: true, toppled: true, offBoard: true }];
+    assert.equal(findExtraPawnX(offBoardCenter), 0);
+
+    // Extra pawn triggers no overlap even when row is crowded (13+ pawns)
+    const crowded = [];
+    for (let i = 0; i < 14; i++) {
+      const next = appendExtraPawnSnapshot(crowded);
+      crowded.push(next[next.length - 1]);
+      crowded[crowded.length - 1].used = true;
+    }
+    assert.equal(crowded.length, 14);
+    assert.ok(crowded.every((p) => Number.isFinite(p.x) && p.x >= -3.5 && p.x <= 3.5));
+
+    // King respawn nudges away from resting on-board pawn near King row, ignores off-board pawn
+    const blockingKing = [{ x: 0.2, z: KING_HOME_Z, offBoard: false, toppled: false }];
+    const nudgedX = resolveKingSpawnX(blockingKing, 0.2, KING_HOME_Z);
+    assert.ok(Math.abs(nudgedX - 0.2) >= 0.8, `Expected King to nudge clear of resting pawn, got ${nudgedX}`);
+    assert.equal(resolveKingSpawnX([{ x: 0.2, z: KING_HOME_Z, offBoard: true, toppled: true }], 0.2, KING_HOME_Z), 0.2);
+
+    // Sanitizer rejects invalid inputs, clamps bounds, and caps list length
+    assert.equal(sanitizePawnSnapshotList(null), null);
+    assert.equal(sanitizePawnSnapshotList([]), null);
+    const sanitized = sanitizePawnSnapshotList([
+      { x: 999, y: -99, z: -999, tiltAngle: 99, used: 1, toppled: 0, offBoard: true },
+    ]);
+    assert.equal(sanitized.length, 1);
+    assert.equal(sanitized[0].x, 11.5);
+    assert.equal(sanitized[0].y, -2);
+    assert.equal(sanitized[0].z, -11.5);
+    assert.equal(sanitized[0].used, true);
+    assert.equal(sanitized[0].offBoard, true);
+    assert.equal(sanitizePawnSnapshotList(Array.from({ length: 100 }, () => ({ x: 0, z: 3.2 }))).length, 64);
   });
 });

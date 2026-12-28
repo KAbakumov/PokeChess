@@ -245,9 +245,11 @@ async function fireOnePenaltyShot(shooterPage, spectatorPage, pawnIndexGuess, ai
   });
 
   const kingScreenX = aimAtKing ? await findRedKingScreenX(shooterPage) : null;
-  const pawnXs = before.overtime ? [0] : [-2.8, -1.4, 0, 1.4, 2.8];
+  const pawnXs = before.overtime
+    ? [0, -1.4, 1.4, -2.8, 2.8, -0.7, 0.7, -2.1, 2.1, -3.15, 3.15]
+    : [-2.8, -1.4, 0, 1.4, 2.8];
   const orderedIndices = before.overtime
-    ? [0]
+    ? pawnXs.map((_, i) => i)
     : [
         pawnIndexGuess % 5,
         0, 1, 2, 3, 4,

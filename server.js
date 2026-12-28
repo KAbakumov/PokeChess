@@ -13,6 +13,11 @@ import {
   resolveContestResult,
 } from './src/engine/gameEngine.js';
 import { createRoomStore } from './src/server/roomStore.js';
+import {
+  appendExtraPawnSnapshot,
+  createInitialPawnsSnapshot,
+  sanitizePawnSnapshotList,
+} from './src/penalty/suddenDeath.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -87,11 +92,12 @@ function createPenaltySession(reason, initiatedBy, firstShooter) {
     phase: 'shoot', // 'shoot' | 'done'
     firstShooter,
     currentShooter: firstShooter,
-    turnStage: 'first', // 'first' (5 shots) | 'second' (5 shots) | 'ot_first' (1 shot) | 'ot_second' (1 shot)
+    turnStage: 'first', // 'first' (5 shots) | 'second' (5 shots) | 'ot_first' (1 extra pawn) | 'ot_second' (1 extra pawn)
     round: 1,
     shotsRemaining: { w: 5, b: 5 },
     shotsTaken: { w: 0, b: 0 },
     scores: { w: 0, b: 0 },
+    pawnsByColor: { w: null, b: null },
     kingX: randomKingX(),
     kingZ: -3.2,
     winner: null,
@@ -100,9 +106,14 @@ function createPenaltySession(reason, initiatedBy, firstShooter) {
   };
 }
 
-function advancePenaltyAfterShot(penalty, scored, nextKingX, nextKingZ) {
+function advancePenaltyAfterShot(penalty, scored, nextKingX, nextKingZ, shooterPawns) {
   const shooter = penalty.currentShooter;
   const opp = oppositeColor(shooter);
+  if (!penalty.pawnsByColor) penalty.pawnsByColor = { w: null, b: null };
+  const sanitized = sanitizePawnSnapshotList(shooterPawns);
+  if (sanitized) {
+    penalty.pawnsByColor[shooter] = sanitized;
+  }
   if (scored) {
     penalty.scores[shooter] += 1;
     penalty.kingX = randomKingX();
@@ -135,12 +146,15 @@ function advancePenaltyAfterShot(penalty, scored, nextKingX, nextKingZ) {
       penalty.active = false;
       return penalty;
     }
-    // Tied! Sudden-death overtime: 1 pawn each
+    // Tied! Sudden-death overtime: ALL existing pawns stay on board, only King respawns & 1 extra pawn is added
     penalty.overtime = true;
     penalty.round += 1;
     penalty.turnStage = 'ot_first';
     penalty.currentShooter = penalty.firstShooter;
     penalty.shotsRemaining = { w: 1, b: 1 };
+    penalty.pawnsByColor[penalty.currentShooter] = appendExtraPawnSnapshot(
+      penalty.pawnsByColor[penalty.currentShooter] || createInitialPawnsSnapshot(5)
+    );
     penalty.kingX = randomKingX();
     penalty.kingZ = -3.2;
     return penalty;
@@ -149,6 +163,9 @@ function advancePenaltyAfterShot(penalty, scored, nextKingX, nextKingZ) {
   if (penalty.turnStage === 'ot_first') {
     penalty.turnStage = 'ot_second';
     penalty.currentShooter = opp;
+    penalty.pawnsByColor[opp] = appendExtraPawnSnapshot(
+      penalty.pawnsByColor[opp] || createInitialPawnsSnapshot(5)
+    );
     penalty.kingX = randomKingX();
     penalty.kingZ = -3.2;
     return penalty;
@@ -161,11 +178,14 @@ function advancePenaltyAfterShot(penalty, scored, nextKingX, nextKingZ) {
       penalty.active = false;
       return penalty;
     }
-    // Still tied! Another sudden death pair
+    // Still tied! Another sudden death round: keep all pawns, respawn King & add 1 more extra pawn
     penalty.round += 1;
     penalty.turnStage = 'ot_first';
     penalty.currentShooter = penalty.firstShooter;
     penalty.shotsRemaining = { w: 1, b: 1 };
+    penalty.pawnsByColor[penalty.currentShooter] = appendExtraPawnSnapshot(
+      penalty.pawnsByColor[penalty.currentShooter] || createInitialPawnsSnapshot(5)
+    );
     penalty.kingX = randomKingX();
     penalty.kingZ = -3.2;
     return penalty;
@@ -396,7 +416,7 @@ wss.on('connection', (ws) => {
       if (!pen || !pen.active || pen.currentShooter !== boundColor) return;
       const kx = typeof msg.kingX === 'number' ? msg.kingX : undefined;
       const kz = typeof msg.kingZ === 'number' ? msg.kingZ : undefined;
-      advancePenaltyAfterShot(pen, Boolean(msg.scored), kx, kz);
+      advancePenaltyAfterShot(pen, Boolean(msg.scored), kx, kz, msg.pawns);
       broadcast(boundRoom, {
         type: 'penalty_shot_scored',
         shooter: boundColor,

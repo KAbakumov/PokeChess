@@ -73,7 +73,7 @@ The penalty mini-game triggers in two scenarios:
 - **Fired pawns stay on the board** as obstacles for subsequent shots, but **each pawn can only be flicked once**.
 - Drag/flick an unused pawn (touch or mouse) with a live aiming arrow to **knock down (topple) or knock off the board** the opponent's King. **Force is applied at the exact 3D spot where you touch the pawn**: hit **low & centered** for a clean slide, whereas striking high, off-center, or carelessly hard imparts tipping torque, spin, and deflection so the pawn topples and rolls short or off-line.
 - **Only the King respawns**, and **only when knocked down or off the board** (awarding **+1 point**). If a shot misses or only nudges the King while it stays standing on the board, no point is scored and the King remains at its new spot.
-- Each player shoots all 5 pawns sequentially (against AI with calibrated distance power and fair human-like randomness). Higher score wins; ties enter **sudden-death overtime** (1 extra pawn each per round until one player scores and the other misses).
+- Each player shoots all 5 pawns sequentially (against AI with calibrated distance power and fair human-like randomness). Higher score wins; ties enter **sudden-death overtime**: **all existing pawns stay on the board** in their exact resting positions, **only the Kings respawn**, and **1 extra unused pawn** is added for each player per round until one player scores and the other misses.
 
 ### 5. Endgame
 Matches end with **Checkmate**, resignation, or a **Penalty Series** settlement. Just like any other move, Checkmate can be contested once per game via the **Contest Move** lifeline.

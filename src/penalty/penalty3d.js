@@ -14,6 +14,21 @@
 
 import * as THREE from 'three';
 import { playClack, playHitKing } from '../audio/sfx.js';
+import {
+  PAWN_HOME_Z,
+  KING_HOME_Z,
+  findExtraPawnX,
+  getRegulationPawnXs,
+  resolveKingSpawnX,
+  serializePawnBody,
+} from './suddenDeath.js';
+
+export {
+  findExtraPawnX,
+  resolveKingSpawnX,
+  appendExtraPawnSnapshot,
+  createInitialPawnsSnapshot,
+} from './suddenDeath.js';
 
 const BOARD_HALF = 4.0;
 const BOARD_EDGE = 4.02;
@@ -906,11 +921,21 @@ export class Penalty3D {
     }
   }
 
-  setupBatch({ shooterColor, pawnCount = 5, kingX = 0, kingZ = -3.2, interactive = true }) {
+  getPawnsSnapshot() {
+    return this.pawns.map((p, idx) => serializePawnBody(p, idx));
+  }
+
+  setupBatch({
+    shooterColor,
+    pawnCount = 5,
+    existingPawns = null,
+    addExtraPawn = false,
+    kingX = 0,
+    kingZ = KING_HOME_Z,
+    interactive = true,
+  }) {
     this.activeShooter = shooterColor;
     this.canShoot = interactive;
-    this.kingX = kingX;
-    this.kingZ = kingZ;
     this.phase = 'idle';
     this.kingKnockedThisShot = false;
     this.activeShotPawnIdx = -1;
@@ -935,23 +960,61 @@ export class Penalty3D {
     }
 
     this.pawns = [];
-    const xs = pawnCount === 1
-      ? [0]
-      : Array.from({ length: pawnCount }, (_, i) => -2.8 + (5.6 * i) / (pawnCount - 1));
-
-    xs.forEach((x, idx) => {
-      const body = createBody({ idx, kind: 'pawn', x, z: 3.2, homeX: x });
-      if (!this.useFallback2D) {
-        const g = this.buildPawnGroup(shooterColor);
-        Object.assign(body, g);
-        this.scene.add(g.outerGroup);
-        this.syncBodyVisual(body);
+    if (Array.isArray(existingPawns) && existingPawns.length > 0) {
+      existingPawns.forEach((snap, idx) => {
+        const body = createBody({
+          idx: Number.isInteger(snap.idx) ? snap.idx : idx,
+          kind: 'pawn',
+          x: Number(snap.x) || 0,
+          z: Number.isFinite(Number(snap.z)) ? Number(snap.z) : PAWN_HOME_Z,
+          homeX: Number.isFinite(Number(snap.homeX)) ? Number(snap.homeX) : (Number(snap.x) || 0),
+        });
+        body.y = Number(snap.y) || 0;
+        body.yaw = Number(snap.yaw) || 0;
+        body.tiltAngle = Number(snap.tiltAngle) || 0;
+        body.tiltDir = Number(snap.tiltDir) || 0;
+        body.rollAngle = Number(snap.rollAngle) || 0;
+        body.used = Boolean(snap.used);
+        body.toppled = Boolean(snap.toppled);
+        body.offBoard = Boolean(snap.offBoard);
+        if (!this.useFallback2D) {
+          const g = this.buildPawnGroup(shooterColor);
+          Object.assign(body, g);
+          this.scene.add(g.outerGroup);
+          this.syncBodyVisual(body);
+        }
+        this.pawns.push(body);
+      });
+      if (addExtraPawn) {
+        const extraX = findExtraPawnX(this.pawns, PAWN_HOME_Z);
+        const extraBody = createBody({ idx: this.pawns.length, kind: 'pawn', x: extraX, z: PAWN_HOME_Z, homeX: extraX });
+        if (!this.useFallback2D) {
+          const g = this.buildPawnGroup(shooterColor);
+          Object.assign(extraBody, g);
+          this.scene.add(g.outerGroup);
+          this.syncBodyVisual(extraBody);
+        }
+        this.pawns.push(extraBody);
       }
-      this.pawns.push(body);
-    });
+    } else {
+      const xs = getRegulationPawnXs(pawnCount);
+      xs.forEach((x, idx) => {
+        const body = createBody({ idx, kind: 'pawn', x, z: PAWN_HOME_Z, homeX: x });
+        if (!this.useFallback2D) {
+          const g = this.buildPawnGroup(shooterColor);
+          Object.assign(body, g);
+          this.scene.add(g.outerGroup);
+          this.syncBodyVisual(body);
+        }
+        this.pawns.push(body);
+      });
+    }
 
     const oppColor = shooterColor === 'w' ? 'b' : 'w';
-    const kingBody = createBody({ idx: 99, kind: 'king', x: kingX, z: kingZ, homeX: kingX });
+    const resolvedKingX = resolveKingSpawnX(this.pawns, kingX, kingZ);
+    this.kingX = resolvedKingX;
+    this.kingZ = kingZ;
+    const kingBody = createBody({ idx: 99, kind: 'king', x: resolvedKingX, z: kingZ, homeX: resolvedKingX });
     if (!this.useFallback2D) {
       const kg = this.buildKingGroup(oppColor);
       Object.assign(kingBody, kg);
@@ -964,15 +1027,8 @@ export class Penalty3D {
   /**
    * Respawns ONLY the King upright on the opponent's first row (slightly nudged if a pawn sits there).
    */
-  respawnKing(nextKingX, nextKingZ = -3.2) {
-    let chosenX = nextKingX;
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const blocked = this.pawns.some(
-        (p) => !p.offBoard && Math.hypot(p.x - chosenX, p.z - nextKingZ) < (KING_RADIUS + effectiveRadius(p) + 0.12)
-      );
-      if (!blocked) break;
-      chosenX = Math.max(-3.1, Math.min(3.1, ((chosenX + 1.35 + 3.1) % 6.2) - 3.1));
-    }
+  respawnKing(nextKingX, nextKingZ = KING_HOME_Z) {
+    const chosenX = resolveKingSpawnX(this.pawns, nextKingX, nextKingZ);
 
     this.kingX = chosenX;
     this.kingZ = nextKingZ;
@@ -1171,6 +1227,7 @@ export class Penalty3D {
             pawnIndex: this.activeShotPawnIdx,
             kingX: this.king.x,
             kingZ: this.king.z,
+            pawns: this.getPawnsSnapshot(),
           });
         }
       }

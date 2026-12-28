@@ -30,6 +30,10 @@ import { computeMoveAnimation } from './engine/moveAnimation.js';
 import { renderLifelineIcon, renderPieceSvg } from './assets/piecesSvg.js';
 import { getSavedLanguage, makeTranslator, saveLanguage } from './i18n/translations.js';
 import { Penalty3D } from './penalty/penalty3d.js';
+import {
+  appendExtraPawnSnapshot,
+  createInitialPawnsSnapshot,
+} from './penalty/suddenDeath.js';
 import { TUTORIAL_TOTAL_STAGES, buildTutorialStage } from './tutorial/tutorialController.js';
 import {
   isMuted,
@@ -1092,6 +1096,7 @@ function openLocalPenalty(reason, initiatedBy, isPractice = false) {
     round: 1,
     shotsRemaining: { w: 5, b: 5 },
     scores: { w: 0, b: 0 },
+    pawnsByColor: { w: null, b: null },
     kingX: randomKingX(),
     kingZ: -3.2,
     winner: null,
@@ -1112,6 +1117,7 @@ function syncRemotePenalty(pen) {
   app.penaltySession = {
     mode: 'multiplayer',
     ...pen,
+    pawnsByColor: pen.pawnsByColor || { w: null, b: null },
     kingZ: pen.kingZ ?? -3.2,
     batchKey,
   };
@@ -1123,11 +1129,12 @@ function syncRemotePenalty(pen) {
     app.penaltyController?.setInteractive(false);
     renderPenaltyHud();
   } else if (prevBatch !== batchKey && app.penaltyController) {
-    const count = pen.overtime ? 1 : 5;
+    const savedPawns = pen.pawnsByColor?.[pen.currentShooter] || null;
     app.penaltyMessage = pen.currentShooter === app.localColor ? app.t('penalty.dragHint') : app.t('penalty.waitingShooter');
     app.penaltyController.setupBatch({
       shooterColor: pen.currentShooter,
-      pawnCount: count,
+      pawnCount: 5,
+      existingPawns: savedPawns,
       kingX: pen.kingX,
       kingZ: pen.kingZ ?? -3.2,
       interactive: pen.currentShooter === app.localColor,
@@ -1168,7 +1175,8 @@ function mountPenalty3D() {
   });
   app.penaltyController.setupBatch({
     shooterColor: s.currentShooter,
-    pawnCount: s.overtime ? 1 : 5,
+    pawnCount: 5,
+    existingPawns: s.pawnsByColor?.[s.currentShooter] || null,
     kingX: s.kingX,
     kingZ: s.kingZ ?? -3.2,
     interactive: isMyShot,
@@ -1187,6 +1195,13 @@ function advanceLocalPenalty(result) {
   const opp = oppositeColor(shooter);
   const shotsLeftBefore = s.shotsRemaining[shooter];
   s.shotsRemaining[shooter] = Math.max(0, shotsLeftBefore - 1);
+
+  if (!s.pawnsByColor) s.pawnsByColor = { w: null, b: null };
+  if (result && typeof result === 'object' && Array.isArray(result.pawns)) {
+    s.pawnsByColor[shooter] = result.pawns;
+  } else if (app.penaltyController) {
+    s.pawnsByColor[shooter] = app.penaltyController.getPawnsSnapshot();
+  }
 
   if (scored) {
     s.scores[shooter] += 1;
@@ -1242,10 +1257,16 @@ function advanceLocalPenalty(result) {
       s.turnStage = 'ot_first';
       s.currentShooter = s.firstShooter;
       s.shotsRemaining = { w: 1, b: 1 };
+      s.pawnsByColor[s.currentShooter] = appendExtraPawnSnapshot(
+        s.pawnsByColor[s.currentShooter] || createInitialPawnsSnapshot(5)
+      );
       showToast(app.t('penalty.suddenDeathToast'), 3200);
     } else if (s.turnStage === 'ot_first') {
       s.turnStage = 'ot_second';
       s.currentShooter = opp;
+      s.pawnsByColor[opp] = appendExtraPawnSnapshot(
+        s.pawnsByColor[opp] || createInitialPawnsSnapshot(5)
+      );
     } else if (s.turnStage === 'ot_second') {
       if (s.scores.w !== s.scores.b) {
         s.winner = s.scores.w > s.scores.b ? 'w' : 'b';
@@ -1255,6 +1276,9 @@ function advanceLocalPenalty(result) {
       s.turnStage = 'ot_first';
       s.currentShooter = s.firstShooter;
       s.shotsRemaining = { w: 1, b: 1 };
+      s.pawnsByColor[s.currentShooter] = appendExtraPawnSnapshot(
+        s.pawnsByColor[s.currentShooter] || createInitialPawnsSnapshot(5)
+      );
       showToast(app.t('penalty.suddenDeathToast'), 3200);
     }
     return false;
@@ -1278,8 +1302,10 @@ function advanceLocalPenalty(result) {
     const isMy = !nextIsAI && s.currentShooter === app.localColor;
     app.penaltyController.setupBatch({
       shooterColor: s.currentShooter,
-      pawnCount: s.overtime ? 1 : 5,
+      pawnCount: 5,
+      existingPawns: s.pawnsByColor?.[s.currentShooter] || null,
       kingX: s.kingX,
+      kingZ: -3.2,
       interactive: isMy,
     });
     app.penaltyMessage = isMy ? app.t('penalty.dragHint') : app.t('penalty.aiAiming');
