@@ -48,6 +48,20 @@ import {
   playPush,
   setMuted,
 } from './audio/sfx.js';
+import {
+  getFreshIdToken,
+  observeAuth,
+  signInWithGoogle,
+  signOutGoogle,
+} from './auth/firebaseClient.js';
+import { generateGuestName, validateGuestName } from './shared/accountRules.js';
+import {
+  GOOGLE_ICON_SVG,
+  formatDelta,
+  renderLeaderboardScreen,
+  renderLobbyScreen,
+  renderProfileModal,
+} from './ui/communityViews.js';
 
 const POKEMON_CARD_ART = {
   jigglypuff: '/assets/card_jigglypuff.jpg',
@@ -166,8 +180,232 @@ const app = {
   penaltySession: null,
   penaltyController: null,
   penaltyMessage: '',
+
+  // Accounts, Guest Session & Profile
+  authUser: null,
+  authError: null,
+  accountProfile: null,
+  accountRank: null,
+  guestId: loadOrCreateGuestId(),
+  guestName: loadSavedGuestName(),
+  guestNameError: null,
+  profileModalOpen: false,
+  nicknameDraft: '',
+  nicknameError: null,
+  nicknameSaving: false,
+
+  // Solo match tracking for vsAi stats & rollback on Contest checkmate win
+  soloMatchId: null,
+  soloReportedMatchId: null,
+
+  // Online Lobby, Matchmaking & Ranked/Disconnect Metadata
+  lobbyStatus: { queueCount: 0, activeMatchesCount: 0 },
+  queueState: 'idle', // 'idle' | 'searching' | 'ai_fallback'
+  queueEmptyOffer: false,
+  queueWaitingAccept: false,
+  inQueueWhileSolo: false,
+  pendingMatchReady: null, // { reservationId, opponent, ranked, expiresInMs }
+  matchType: 'friend', // 'friend' | 'lobby'
+  matchRanked: false,
+  playerMeta: { w: null, b: null },
+  matchSummary: null,
+  disconnectGrace: null,
+  disconnectTickTimer: null,
+
+  // Leaderboard
+  leaderboardData: { topPlayers: [], viewerStanding: null, totalPlayers: 0 },
+  leaderboardLoading: false,
 };
 app.t = makeTranslator(app.lang);
+
+function loadOrCreateGuestId() {
+  try {
+    let id = sessionStorage.getItem('pokechess_guest_id');
+    if (!id) {
+      id = `g_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+      sessionStorage.setItem('pokechess_guest_id', id);
+    }
+    return id;
+  } catch {
+    return `g_${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
+
+function loadSavedGuestName() {
+  try {
+    const saved = sessionStorage.getItem('pokechess_guest_name');
+    if (saved) return saved;
+    const generated = generateGuestName();
+    sessionStorage.setItem('pokechess_guest_name', generated);
+    return generated;
+  } catch {
+    return generateGuestName();
+  }
+}
+
+function saveGuestName(name) {
+  app.guestName = name;
+  try { sessionStorage.setItem('pokechess_guest_name', name); } catch {}
+}
+
+function newSoloMatchId() {
+  return `m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+async function apiFetch(url, { method = 'GET', body = null, authRequired = false } = {}) {
+  const headers = {};
+  const token = await getFreshIdToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  else if (authRequired) return { ok: false, status: 401, code: 'UNAUTHORIZED' };
+  if (body !== null) headers['Content-Type'] = 'application/json';
+  const res = await fetch(url, {
+    method,
+    headers,
+    body: body !== null ? JSON.stringify(body) : undefined,
+  });
+  let data = {};
+  try { data = await res.json(); } catch {}
+  return { ...data, ok: res.ok && data.ok !== false, status: res.status };
+}
+
+async function syncAccountSession() {
+  if (!app.authUser) {
+    app.accountProfile = null;
+    app.accountRank = null;
+    return;
+  }
+  const res = await apiFetch('/api/auth/session', { method: 'POST', authRequired: true });
+  if (res.ok && res.user) {
+    app.accountProfile = res.user;
+    app.accountRank = res.rank ?? null;
+    app.nicknameDraft = res.user.nickname;
+    if (app.ws && app.ws.readyState === WebSocket.OPEN) {
+      await sendIdentifyOverWs();
+    }
+    render();
+  }
+}
+
+async function sendIdentifyOverWs() {
+  if (!app.ws || app.ws.readyState !== WebSocket.OPEN) return;
+  const idToken = await getFreshIdToken();
+  app.ws.send(JSON.stringify({
+    type: 'identify',
+    idToken: idToken || undefined,
+    guestId: app.guestId,
+    guestName: app.guestName,
+  }));
+}
+
+async function refreshLeaderboard() {
+  app.leaderboardLoading = true;
+  render();
+  const res = await apiFetch('/api/leaderboard?limit=50');
+  app.leaderboardLoading = false;
+  if (res.ok) {
+    app.leaderboardData = {
+      topPlayers: res.topPlayers || [],
+      viewerStanding: res.viewerStanding || null,
+      totalPlayers: res.totalPlayers || 0,
+    };
+  }
+  render();
+}
+
+async function openLeaderboardScreen() {
+  app.screen = 'leaderboard';
+  render();
+  await refreshLeaderboard();
+}
+
+async function openLobbyScreen() {
+  app.screen = 'lobby';
+  app.authError = null;
+  if (app.authUser) await syncAccountSession();
+  connectWs(async () => {
+    await sendIdentifyOverWs();
+    if (app.ws && app.ws.readyState === WebSocket.OPEN) {
+      app.ws.send(JSON.stringify({ type: 'lobby_subscribe' }));
+    }
+  });
+  render();
+}
+
+async function handleGoogleSignIn() {
+  app.authError = null;
+  const res = await signInWithGoogle();
+  if (!res.ok && res.errorCode !== 'redirecting_localhost') {
+    app.authError = { code: res.errorCode, standaloneUrl: res.standaloneUrl };
+    showToast(app.t(res.errorCode === 'auth/unauthorized-domain' ? 'authUnauthorizedDomain' : 'authPopupBlocked'), 4200);
+    render();
+  }
+}
+
+async function reportSoloGameIfNeeded() {
+  if (app.mode !== 'solo' || !app.authUser || !app.soloMatchId) return;
+  const s = app.state;
+  if (!['checkmate', 'stalemate', 'penalty_win', 'resigned'].includes(s.status)) return;
+  if (app.soloReportedMatchId === app.soloMatchId) return;
+  app.soloReportedMatchId = app.soloMatchId;
+  const outcome = s.winner === 'draw' ? 'draw' : s.winner === app.localColor ? 'win' : 'loss';
+  const res = await apiFetch('/api/stats/solo-result', {
+    method: 'POST',
+    authRequired: true,
+    body: {
+      matchId: app.soloMatchId,
+      outcome,
+      reason: s.winReason || s.status,
+    },
+  });
+  if (res.ok && res.user) {
+    app.accountProfile = res.user;
+    app.accountRank = res.rank ?? null;
+    showToast(app.t('statsSavedToast'), 2400);
+    render();
+  } else {
+    app.soloReportedMatchId = null;
+  }
+}
+
+async function revertSoloGameIfNeeded() {
+  if (app.mode !== 'solo' || !app.authUser || !app.soloMatchId) return;
+  if (app.soloReportedMatchId !== app.soloMatchId) return;
+  const oldId = app.soloMatchId;
+  app.soloReportedMatchId = null;
+  app.soloMatchId = newSoloMatchId();
+  const res = await apiFetch('/api/stats/solo-result', {
+    method: 'POST',
+    authRequired: true,
+    body: { matchId: oldId, revert: true },
+  });
+  if (res.ok && res.user) {
+    app.accountProfile = res.user;
+    app.accountRank = res.rank ?? null;
+  }
+}
+
+function updateDisconnectCountdownTimer() {
+  if (app.disconnectTickTimer) {
+    clearInterval(app.disconnectTickTimer);
+    app.disconnectTickTimer = null;
+  }
+  if (!app.disconnectGrace) return;
+  app.disconnectTickTimer = setInterval(() => {
+    if (!app.disconnectGrace || Date.now() >= app.disconnectGrace.expiresAt) {
+      clearInterval(app.disconnectTickTimer);
+      app.disconnectTickTimer = null;
+    }
+    if (app.screen === 'game' && app.mode === 'multiplayer') {
+      const el = document.getElementById('disconnect-grace-text');
+      if (el && app.disconnectGrace) {
+        const sec = Math.max(0, Math.ceil((app.disconnectGrace.expiresAt - Date.now()) / 1000));
+        const sideLabel = app.playerMeta?.[app.disconnectGrace.color]?.displayName
+          || app.t(app.disconnectGrace.color === 'w' ? 'white' : 'black');
+        el.textContent = `⚠️ ${app.t('disconnectGraceBanner', { side: sideLabel, sec })}`;
+      }
+    }
+  }, 500);
+}
 
 function isColorControlledByAI(color) {
   return app.mode === 'aivsai' || (app.mode === 'solo' && color !== app.localColor);
@@ -498,13 +736,20 @@ function spawnFloatingDamage(r, c, text) {
 }
 
 /* ---------- Game Lifecycle ---------- */
-function startSoloGame() {
-  disconnectWs();
+function startSoloGame({ keepQueue = false } = {}) {
+  if (!keepQueue) {
+    if (app.inQueueWhileSolo || app.queueState !== 'idle') leaveLobbyQueue();
+    disconnectWs();
+    app.inQueueWhileSolo = false;
+    app.pendingMatchReady = null;
+  }
   cancelPendingAI();
   clearMoveAnimation();
   app.mode = 'solo';
   app.screen = 'game';
   app.localColor = 'w';
+  app.soloMatchId = newSoloMatchId();
+  app.soloReportedMatchId = null;
   app.state = createInitialState();
   app.selectedSquare = null;
   app.selectedCard = null;
@@ -517,7 +762,49 @@ function startSoloGame() {
   render();
 }
 
+function startSoloWhileQueued() {
+  app.inQueueWhileSolo = true;
+  app.queueState = 'ai_fallback';
+  app.queueEmptyOffer = false;
+  if (app.ws && app.ws.readyState === WebSocket.OPEN) {
+    app.ws.send(JSON.stringify({ type: 'queue_set_mode', mode: 'ai_fallback' }));
+  }
+  startSoloGame({ keepQueue: true });
+}
+
+function leaveLobbyQueue() {
+  app.queueState = 'idle';
+  app.queueEmptyOffer = false;
+  app.queueWaitingAccept = false;
+  app.inQueueWhileSolo = false;
+  app.pendingMatchReady = null;
+  if (app.ws && app.ws.readyState === WebSocket.OPEN) {
+    app.ws.send(JSON.stringify({ type: 'queue_leave' }));
+  }
+}
+
+async function joinLobbyQueue() {
+  app.queueState = 'searching';
+  app.queueEmptyOffer = false;
+  app.queueWaitingAccept = false;
+  app.pendingMatchReady = null;
+  render();
+  connectWs(async () => {
+    const idToken = await getFreshIdToken();
+    if (app.ws && app.ws.readyState === WebSocket.OPEN) {
+      app.ws.send(JSON.stringify({
+        type: 'queue_join',
+        mode: 'waiting',
+        idToken: idToken || undefined,
+        guestId: app.guestId,
+        guestName: app.guestName,
+      }));
+    }
+  });
+}
+
 function startAiVsAiGame() {
+  if (app.inQueueWhileSolo || app.queueState !== 'idle') leaveLobbyQueue();
   disconnectWs();
   cancelPendingAI();
   clearMoveAnimation();
@@ -540,6 +827,7 @@ function startAiVsAiGame() {
 }
 
 function startTutorial(stageIdx = 0) {
+  if (app.inQueueWhileSolo || app.queueState !== 'idle') leaveLobbyQueue();
   disconnectWs();
   cancelPendingAI();
   clearMoveAnimation();
@@ -587,6 +875,10 @@ function executeLocalMove(move, isAI = false) {
       setTimeout(() => advanceTutorial(), 950);
     }
     return;
+  }
+
+  if (['checkmate', 'stalemate', 'penalty_win', 'resigned'].includes(app.state.status)) {
+    void reportSoloGameIfNeeded();
   }
 
   maybeScheduleNextAI();
@@ -675,10 +967,16 @@ function disconnectWs() {
     app.ws = null;
     try { oldWs.close(); } catch {}
   }
+  if (app.disconnectTickTimer) {
+    clearInterval(app.disconnectTickTimer);
+    app.disconnectTickTimer = null;
+  }
+  app.disconnectGrace = null;
   app.roomCode = null;
   app.playerToken = null;
   app.signedSnapshot = null;
   app.penaltyOffer = null;
+  app.matchSummary = null;
 }
 
 function flushWsQueue() {
@@ -774,7 +1072,11 @@ function connectWs(onOpen) {
       clearTimeout(wsPingTimeout);
       wsPingTimeout = null;
     }
-    if (app.ws === ws && app.mode === 'multiplayer' && app.roomCode && !wsReconnectBlocked) {
+    if (app.ws === ws && !wsReconnectBlocked && (
+      (app.mode === 'multiplayer' && app.roomCode)
+      || app.screen === 'lobby'
+      || app.queueState !== 'idle'
+    )) {
       app.ws = null;
       if (!app.wsReconnectTimer) {
         const delays = [1000, 1500, 2500, 4000];
@@ -782,8 +1084,26 @@ function connectWs(onOpen) {
         wsReconnectAttempts += 1;
         app.wsReconnectTimer = setTimeout(() => {
           app.wsReconnectTimer = null;
-          if (app.mode === 'multiplayer' && app.roomCode && !app.ws && !wsReconnectBlocked) {
-            joinOnlineRoom(app.roomCode);
+          if (!app.ws && !wsReconnectBlocked) {
+            if (app.mode === 'multiplayer' && app.roomCode) {
+              joinOnlineRoom(app.roomCode);
+            } else if (app.queueState !== 'idle') {
+              const targetMode = app.inQueueWhileSolo ? 'ai_fallback' : 'waiting';
+              connectWs(async () => {
+                const idToken = await getFreshIdToken();
+                if (app.ws && app.ws.readyState === WebSocket.OPEN) {
+                  app.ws.send(JSON.stringify({
+                    type: 'queue_join',
+                    mode: targetMode,
+                    idToken: idToken || undefined,
+                    guestId: app.guestId,
+                    guestName: app.guestName,
+                  }));
+                }
+              });
+            } else if (app.screen === 'lobby') {
+              void openLobbyScreen();
+            }
           }
         }, delay);
       }
@@ -816,19 +1136,29 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('online', resumeMultiplayerConnection);
 
 function createOnlineRoom() {
+  if (app.inQueueWhileSolo || app.queueState !== 'idle') leaveLobbyQueue();
   cancelPendingAI();
   clearMoveAnimation();
   app.wsQueue = [];
   wsReconnectBlocked = false;
-  connectWs(() => {
+  connectWs(async () => {
     app.mode = 'multiplayer';
-    app.ws.send(JSON.stringify({ type: 'create_room' }));
+    const idToken = await getFreshIdToken();
+    if (app.ws && app.ws.readyState === WebSocket.OPEN) {
+      app.ws.send(JSON.stringify({
+        type: 'create_room',
+        idToken: idToken || undefined,
+        guestId: app.guestId,
+        guestName: app.guestName,
+      }));
+    }
   });
 }
 
 function joinOnlineRoom(rawCode) {
   const code = String(rawCode || '').trim().toUpperCase();
   if (!code) return;
+  if (app.inQueueWhileSolo || app.queueState !== 'idle') leaveLobbyQueue();
   cancelPendingAI();
   clearMoveAnimation();
   wsReconnectBlocked = false;
@@ -838,23 +1168,122 @@ function joinOnlineRoom(rawCode) {
     const s = localStorage.getItem(`pokechess_snap_${code}`);
     if (s) savedSnap = JSON.parse(s);
   } catch {}
-  connectWs(() => {
+  connectWs(async () => {
     app.mode = 'multiplayer';
-    app.ws.send(JSON.stringify({
-      type: 'join_room',
-      roomCode: code,
-      playerToken: savedToken,
-      snapshot: savedSnap,
-    }));
+    const idToken = await getFreshIdToken();
+    if (app.ws && app.ws.readyState === WebSocket.OPEN) {
+      app.ws.send(JSON.stringify({
+        type: 'join_room',
+        roomCode: code,
+        playerToken: savedToken,
+        snapshot: savedSnap,
+        idToken: idToken || undefined,
+        guestId: app.guestId,
+        guestName: app.guestName,
+      }));
+    }
   });
 }
 
 function handleWsMessage(msg) {
+  if (msg.type === 'identified') {
+    return;
+  }
+
+  if (msg.type === 'lobby_status') {
+    app.lobbyStatus = {
+      queueCount: msg.queueCount || 0,
+      activeMatchesCount: msg.activeMatchesCount || 0,
+    };
+    if (app.screen === 'lobby' || app.inQueueWhileSolo) render();
+    return;
+  }
+
+  if (msg.type === 'queue_joined') {
+    app.queueState = msg.mode === 'ai_fallback' ? 'ai_fallback' : 'searching';
+    app.queueEmptyOffer = Boolean(msg.emptyLobby);
+    app.queueWaitingAccept = Boolean(msg.waitingForAccept);
+    if (typeof msg.queueCount === 'number') {
+      app.lobbyStatus.queueCount = msg.queueCount;
+    }
+    render();
+    return;
+  }
+
+  if (msg.type === 'queue_left') {
+    app.queueState = 'idle';
+    app.queueEmptyOffer = false;
+    app.queueWaitingAccept = false;
+    app.inQueueWhileSolo = false;
+    app.pendingMatchReady = null;
+    if (msg.reason === 'declined_match') {
+      showToast(app.t('declinedMatchToast'), 2800);
+    }
+    render();
+    return;
+  }
+
+  if (msg.type === 'lobby_match_ready') {
+    app.pendingMatchReady = {
+      reservationId: msg.reservationId,
+      opponent: msg.opponent,
+      ranked: Boolean(msg.ranked),
+      expiresInMs: msg.expiresInMs || 30000,
+    };
+    playLifeline();
+    render();
+    return;
+  }
+
+  if (msg.type === 'lobby_match_cancelled') {
+    app.pendingMatchReady = null;
+    app.queueWaitingAccept = false;
+    if (msg.reason === 'opponent_left') {
+      showToast(app.t('waitingOpponentLeftToast'), 3400);
+    } else if (msg.reason === 'expired') {
+      showToast(app.t('matchReadyExpiredToast'), 3400);
+    }
+    render();
+    return;
+  }
+
+  if (msg.type === 'lobby_match_started') {
+    cancelPendingAI();
+    clearMoveAnimation();
+    closePenaltyModal();
+    app.queueState = 'idle';
+    app.queueEmptyOffer = false;
+    app.queueWaitingAccept = false;
+    app.inQueueWhileSolo = false;
+    app.pendingMatchReady = null;
+    app.soloMatchId = null;
+    app.soloReportedMatchId = null;
+    app.mode = 'multiplayer';
+    app.matchType = 'lobby';
+    app.matchRanked = Boolean(msg.ranked);
+    showToast(app.t('switchedToOnlineToast'), 2600);
+    return;
+  }
+
   if (msg.type === 'room_joined') {
     const wasAlreadyInRoom = app.roomCode === msg.roomCode;
+    app.mode = 'multiplayer';
     app.roomCode = msg.roomCode;
     app.localColor = msg.color;
     app.playerToken = msg.playerToken;
+    app.matchType = msg.matchType || app.matchType || 'friend';
+    app.matchRanked = Boolean(msg.ranked);
+    app.queueState = 'idle';
+    app.queueEmptyOffer = false;
+    app.queueWaitingAccept = false;
+    app.inQueueWhileSolo = false;
+    app.pendingMatchReady = null;
+    app.selectedSquare = null;
+    app.selectedCard = null;
+    app.pushPhase = null;
+    app.legalMovesForSelection = [];
+    app.aiSuggestion = null;
+    app.statusNotice = null;
     app.screen = 'game';
     wsReconnectBlocked = false;
     saveRoomToken(msg.roomCode, msg.playerToken);
@@ -871,10 +1300,22 @@ function handleWsMessage(msg) {
   }
 
   if (msg.type === 'room_state') {
+    const prevSummaryMatchId = app.matchSummary?.matchId || null;
     app.state = msg.state;
     app.presence = msg.presence || app.presence;
     app.penaltyOffer = msg.penaltyOffer;
     app.signedSnapshot = msg.snapshot;
+    app.matchType = msg.matchType || app.matchType || 'friend';
+    app.matchRanked = Boolean(msg.ranked);
+    app.playerMeta = msg.playerMeta || app.playerMeta;
+    app.matchSummary = msg.matchSummary || null;
+    app.disconnectGrace = msg.disconnectGrace || null;
+    updateDisconnectCountdownTimer();
+
+    if (app.matchSummary?.recorded && app.matchSummary.matchId !== prevSummaryMatchId && app.authUser) {
+      void syncAccountSession();
+    }
+
     try {
       if (msg.roomCode && msg.snapshot) {
         localStorage.setItem(`pokechess_snap_${msg.roomCode}`, JSON.stringify(msg.snapshot));
@@ -1323,6 +1764,9 @@ function finishLocalPenalty() {
 
   if (s.reason === 'contest') {
     const won = s.winner === s.initiatedBy;
+    if (won && app.mode === 'solo') {
+      void revertSoloGameIfNeeded();
+    }
     app.state = resolveContestResult(app.state, s.initiatedBy, won);
     showToast(app.t(won ? 'contestWon' : 'contestLost'), 3600);
     if (won) {
@@ -1335,6 +1779,9 @@ function finishLocalPenalty() {
     app.state.status = 'penalty_win';
     app.state.winner = s.winner;
     app.state.winReason = 'penalty';
+    if (app.mode === 'solo') {
+      void reportSoloGameIfNeeded();
+    }
   }
   render();
 }
@@ -1461,10 +1908,17 @@ function render() {
     clearMoveAnimationStateOnly();
   }
 
+  const mainView =
+    app.screen === 'menu' ? renderLanding() :
+    app.screen === 'lobby' ? renderLobbyScreen(app, escapeHtml) :
+    app.screen === 'leaderboard' ? renderLeaderboardScreen(app, escapeHtml) :
+    renderGameWorkspace();
+
   root.innerHTML = `
     ${renderTopbar()}
-    ${app.screen === 'menu' ? renderLanding() : renderGameWorkspace()}
+    ${mainView}
     ${app.lifelineModal ? renderLifelineModal() : ''}
+    ${app.profileModalOpen ? renderProfileModal(app, escapeHtml) : ''}
     ${app.helpModalOpen ? renderHelpModal() : ''}
     ${app.penaltyOpen ? renderPenaltyModal() : ''}
     <div id="toast-root" class="toast-container"></div>
@@ -1484,14 +1938,28 @@ function renderToasts() {
 }
 
 function renderTopbar() {
+  const isSignedIn = Boolean(app.authUser && app.accountProfile);
   return `
     <header class="topbar">
-      <div class="topbar-brand">
+      <div class="topbar-brand" id="brand-home" style="cursor:pointer;">
         <div class="brand-mark" aria-hidden="true">♛</div>
         <div class="brand-title">${escapeHtml(app.t('appTitle'))}</div>
       </div>
       <div class="topbar-actions">
-        ${app.screen === 'game' ? `<button id="btn-menu" class="pill-btn">← ${escapeHtml(app.t('backToMenu'))}</button>` : ''}
+        ${app.screen !== 'menu' ? `<button id="btn-menu" class="pill-btn">← ${escapeHtml(app.t('backToMenu'))}</button>` : ''}
+        <button id="btn-nav-lobby" class="pill-btn ${app.screen === 'lobby' ? 'active' : ''}">🌐 ${escapeHtml(app.t('onlineLobbyBtn'))}</button>
+        <button id="btn-nav-leaderboard" class="pill-btn ${app.screen === 'leaderboard' ? 'active' : ''}">🏆 ${escapeHtml(app.t('leaderboardBtn'))}</button>
+        ${isSignedIn ? `
+          <button id="btn-open-profile" class="account-pill">
+            <span>👤 ${escapeHtml(app.accountProfile.nickname)}</span>
+            <span class="rating-chip">${app.accountProfile.rating}</span>
+          </button>
+        ` : `
+          <button id="btn-topbar-signin" class="google-btn">
+            ${GOOGLE_ICON_SVG}
+            <span>${escapeHtml(app.t('signInGoogle'))}</span>
+          </button>
+        `}
         <button id="btn-help" class="pill-btn">❓ ${escapeHtml(app.t('helpBtn'))}</button>
         <button id="btn-mute" class="pill-btn">${app.muted ? '🔇' : '🔊'} ${escapeHtml(app.t(app.muted ? 'soundOff' : 'soundOn'))}</button>
         <div class="lang-switch" role="group" aria-label="Language">
@@ -1525,6 +1993,14 @@ function renderLanding() {
       </div>
 
       <section class="mode-grid">
+        <article class="mode-card featured">
+          <div class="mode-icon">🌐</div>
+          <h2>${escapeHtml(app.t('onlineLobby'))}</h2>
+          <p>${escapeHtml(app.t('onlineLobbyDesc'))}</p>
+          <button id="btn-enter-lobby" class="primary-btn">${escapeHtml(app.t('enterLobbyBtn'))}</button>
+          <button id="btn-landing-leaderboard" class="secondary-btn">🏆 ${escapeHtml(app.t('viewLeaderboardBtn'))}</button>
+        </article>
+
         <article class="mode-card">
           <div class="mode-icon">🤖</div>
           <h2>${escapeHtml(app.t('singlePlayer'))}</h2>
@@ -1616,6 +2092,14 @@ function renderMiniLifelines(color) {
   `;
 }
 
+function formatPlayerDisplay(color, fallbackLabel) {
+  const meta = app.playerMeta?.[color];
+  if (app.mode === 'multiplayer' && meta?.displayName) {
+    return meta.displayName;
+  }
+  return fallbackLabel;
+}
+
 function renderGameWorkspace() {
   const s = app.state;
   const oppColor = oppositeColor(app.localColor);
@@ -1627,6 +2111,26 @@ function renderGameWorkspace() {
   const showSettlement = app.mode !== 'tutorial' && !isWatch && canOfferPenaltySettlement(s);
   const canContest = app.mode !== 'tutorial' && !isWatch && canContestLastMove(s, app.localColor);
   const isGameOver = ['checkmate', 'stalemate', 'penalty_win', 'resigned'].includes(s.status);
+  const oppMeta = app.mode === 'multiplayer' ? app.playerMeta?.[oppColor] : null;
+  const myMeta = app.mode === 'multiplayer' ? app.playerMeta?.[app.localColor] : null;
+
+  const oppName = isWatch
+    ? app.t('aiBlackLabel')
+    : app.mode === 'solo'
+      ? `${app.t('aiLabel')} (${app.t(oppColor === 'w' ? 'white' : 'black')})`
+      : `${formatPlayerDisplay(oppColor, app.t('opponent'))} (${app.t(oppColor === 'w' ? 'white' : 'black')})`;
+  const myName = isWatch
+    ? app.t('aiWhiteLabel')
+    : app.mode === 'multiplayer' && myMeta?.displayName
+      ? `${myMeta.displayName} (${app.t(app.localColor === 'w' ? 'white' : 'black')})`
+      : `${app.t('you')} (${app.t(app.localColor === 'w' ? 'white' : 'black')})`;
+
+  const graceSec = app.disconnectGrace
+    ? Math.max(0, Math.ceil((app.disconnectGrace.expiresAt - Date.now()) / 1000))
+    : 0;
+  const graceSide = app.disconnectGrace
+    ? (app.playerMeta?.[app.disconnectGrace.color]?.displayName || app.t(app.disconnectGrace.color === 'w' ? 'white' : 'black'))
+    : '';
 
   return `
     <main class="game-shell">
@@ -1634,20 +2138,60 @@ function renderGameWorkspace() {
         ${app.mode === 'tutorial' ? renderTutorialBanner() : ''}
         ${isWatch ? renderSpectatorBar() : ''}
 
-        ${app.mode === 'multiplayer' && app.roomCode ? `
-          <div class="room-bar">
+        ${app.inQueueWhileSolo && app.pendingMatchReady ? `
+          <div class="opponent-ready-banner" role="alert">
             <div>
-              ${escapeHtml(app.t('roomLabel'))}: <span class="room-code-tag">${app.roomCode}</span>
-              ${!app.presence.bJoined ? `<span style="margin-left:8px;color:#93c5fd;">${escapeHtml(app.t('waitingFriend'))}</span>` : ''}
+              <div style="font-weight:800;font-size:0.96rem;">⚔️ ${escapeHtml(app.t('opponentReadyTitle'))}</div>
+              <div style="font-size:0.84rem;opacity:0.95;">
+                ${escapeHtml(app.pendingMatchReady.opponent?.isGuest
+                  ? app.t('opponentReadyBodyGuest', { name: app.pendingMatchReady.opponent.displayName })
+                  : app.t('opponentReadyBody', { name: app.pendingMatchReady.opponent.displayName, rating: app.pendingMatchReady.opponent.rating ?? 1200 }))}
+              </div>
+            </div>
+            <div class="ready-actions">
+              <button id="btn-accept-ready-match" class="primary-btn" style="padding:7px 14px;font-size:0.84rem;">${escapeHtml(app.t('joinMatchBtn'))}</button>
+              <button id="btn-decline-ready-match" class="secondary-btn" style="padding:7px 12px;font-size:0.84rem;">${escapeHtml(app.t('keepPlayingAiBtn'))}</button>
+            </div>
+          </div>
+        ` : app.inQueueWhileSolo ? `
+          <div class="queue-bg-bar">
+            <span>🔎 ${escapeHtml(app.t('bgQueueActive', { count: app.lobbyStatus.queueCount || 1 }))}</span>
+            <button id="btn-leave-bg-queue" class="pill-btn">${escapeHtml(app.t('leaveQueueBtn'))}</button>
+          </div>
+        ` : ''}
+
+        ${app.mode === 'multiplayer' && app.roomCode && app.matchType === 'lobby' ? `
+          <div class="lobby-match-bar">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="match-badge ${app.matchRanked ? 'ranked' : 'unranked'}">
+                ${app.matchRanked ? '🏆 ' + escapeHtml(app.t('rankedMatchBadge')) : '🎮 ' + escapeHtml(app.t('unrankedGuestBadge'))}
+              </span>
+              <span class="hint-text">${escapeHtml(app.t('roomLabel'))}: <span class="room-code-tag">${app.roomCode}</span></span>
+            </div>
+            <button id="btn-return-lobby-top" class="pill-btn">${escapeHtml(app.t('returnToLobbyBtn'))}</button>
+          </div>
+        ` : app.mode === 'multiplayer' && app.roomCode ? `
+          <div class="room-bar">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span>${escapeHtml(app.t('roomLabel'))}: <span class="room-code-tag">${app.roomCode}</span></span>
+              <span class="match-badge unranked">${escapeHtml(app.t('friendMatchBadge'))}</span>
+              ${!app.presence.bJoined ? `<span style="color:#93c5fd;">${escapeHtml(app.t('waitingFriend'))}</span>` : ''}
             </div>
             <button id="btn-copy-link" class="pill-btn">${app.linkCopied ? '✅ ' + escapeHtml(app.t('linkCopied')) : '📋 ' + escapeHtml(app.t('copyLink'))}</button>
+          </div>
+        ` : ''}
+
+        ${app.mode === 'multiplayer' && app.disconnectGrace && !isGameOver ? `
+          <div class="disconnect-grace-bar" id="disconnect-grace-text">
+            ⚠️ ${escapeHtml(app.t('disconnectGraceBanner', { side: graceSide, sec: graceSec }))}
           </div>
         ` : ''}
 
         <div class="player-strip ${oppTurn ? 'active-turn' : ''}">
           <div class="player-identity">
             <span class="color-dot ${oppColor}"></span>
-            <span>${escapeHtml(isWatch ? app.t('aiBlackLabel') : app.mode === 'solo' ? `${app.t('aiLabel')} (${app.t(oppColor === 'w' ? 'white' : 'black')})` : `${app.t('opponent')} (${app.t(oppColor === 'w' ? 'white' : 'black')})`)}</span>
+            <span>${escapeHtml(oppName)}</span>
+            ${oppMeta && !oppMeta.isGuest && oppMeta.rating ? `<span class="rating-chip">${oppMeta.rating}</span>` : oppMeta?.isGuest ? `<span class="rating-chip">${escapeHtml(app.t('guestBadge'))}</span>` : ''}
             ${(app.mode === 'solo' || isWatch) ? renderMiniLifelines(oppColor) : ''}
             <div class="opp-cards-mini">
               ${s.hands[oppColor].map((c) => `<span class="opp-card-pip" title="${escapeHtml(app.t(`pieces.${c}.name`))}"><img src="${POKEMON_CARD_ART[c]}" alt="" /></span>`).join('')}
@@ -1672,7 +2216,8 @@ function renderGameWorkspace() {
         <div class="player-strip ${myTurn ? 'active-turn' : ''}">
           <div class="player-identity">
             <span class="color-dot ${app.localColor}"></span>
-            <span>${escapeHtml(isWatch ? app.t('aiWhiteLabel') : `${app.t('you')} (${app.t(app.localColor === 'w' ? 'white' : 'black')})`)}</span>
+            <span>${escapeHtml(myName)}</span>
+            ${myMeta && !myMeta.isGuest && myMeta.rating ? `<span class="rating-chip">${myMeta.rating}</span>` : app.mode === 'multiplayer' && myMeta?.isGuest ? `<span class="rating-chip">${escapeHtml(app.t('guestBadge'))}</span>` : ''}
             ${isWatch ? renderMiniLifelines(app.localColor) : ''}
             ${isWatch ? `
               <div class="opp-cards-mini">
@@ -1883,6 +2428,7 @@ function renderContextualBanner() {
 function renderGameOverCard(canContest) {
   const s = app.state;
   const titleKey =
+    s.winReason === 'disconnect' ? 'disconnectWinTitle' :
     s.status === 'checkmate' ? 'checkmateTitle' :
     s.status === 'stalemate' ? 'stalemateTitle' :
     s.status === 'penalty_win' ? 'penaltyWinTitle' : 'resignTitle';
@@ -1891,15 +2437,48 @@ function renderGameOverCard(canContest) {
     app.mode === 'aivsai' ? app.t(s.winner === 'w' ? 'aiWhiteWon' : 'aiBlackWon') :
     s.winner === app.localColor ? app.t('youWon') : app.t('youLost');
 
+  const myRatingChange = app.mode === 'multiplayer' && app.matchSummary?.ratingChanges
+    ? app.matchSummary.ratingChanges[app.localColor]
+    : null;
+  const isLobby = app.mode === 'multiplayer' && app.matchType === 'lobby';
+  const showGuestPrompt = app.mode !== 'aivsai' && app.mode !== 'tutorial' && !app.authUser;
+
   return `
     <div class="status-banner ${app.mode === 'aivsai' || s.winner === app.localColor ? '' : 'danger'}" style="flex-direction:column;align-items:flex-start;">
       <div style="font-size:1.05rem;font-weight:800;">${escapeHtml(app.t(titleKey))} — ${escapeHtml(resultText)}</div>
+      ${myRatingChange ? `
+        <div style="font-size:0.9rem;">
+          🏆 <span class="${myRatingChange.delta >= 0 ? 'rating-delta-pos' : 'rating-delta-neg'}">${escapeHtml(app.t('ratingChangeLabel', {
+            before: myRatingChange.before,
+            after: myRatingChange.after,
+            delta: formatDelta(myRatingChange.delta),
+          }))}</span>
+        </div>
+      ` : app.mode === 'multiplayer' && !app.matchRanked ? `
+        <div style="font-size:0.82rem;opacity:0.9;">${escapeHtml(app.t('unrankedNoRatingChange'))}</div>
+      ` : ''}
+      ${showGuestPrompt ? `
+        <div style="font-size:0.8rem;display:flex;align-items:center;gap:8px;flex-wrap:wrap;opacity:0.95;">
+          <span>${escapeHtml(app.t('postGameGuestPrompt'))}</span>
+          <button id="btn-postgame-signin" class="google-btn" style="padding:4px 10px;font-size:0.74rem;">
+            ${GOOGLE_ICON_SVG}
+            <span>${escapeHtml(app.t('signInGoogle'))}</span>
+          </button>
+        </div>
+      ` : ''}
       ${canContest ? `
         <div style="font-size:0.84rem;">${escapeHtml(app.t('contestCheckmateHint'))}</div>
         <button id="btn-contest-mate" class="primary-btn">🔨 ${escapeHtml(app.t('lifelines.contest.name'))}</button>
       ` : ''}
       ${s.status === 'stalemate' && app.mode !== 'aivsai' ? `
         <button id="btn-settle-penalty" class="primary-btn">🎯 ${escapeHtml(app.t('settlePenaltyBtn'))}</button>
+      ` : ''}
+      ${isLobby ? `
+        <div class="post-game-actions">
+          <button id="btn-post-find-new" class="primary-btn">⚔️ ${escapeHtml(app.t('findNewMatchBtn'))}</button>
+          <button id="btn-post-rematch" class="secondary-btn">↻ ${escapeHtml(app.t('rematchBtn'))}</button>
+          <button id="btn-post-return-lobby" class="secondary-btn">🌐 ${escapeHtml(app.t('returnToLobbyBtn'))}</button>
+        </div>
       ` : ''}
     </div>
   `;
@@ -2399,6 +2978,49 @@ function renderPenaltyHud() {
   }
 }
 
+function clearRoomUrlParam() {
+  try {
+    const url = new URL(location.href);
+    if (url.searchParams.has('room')) {
+      url.searchParams.delete('room');
+      history.replaceState({}, '', url);
+    }
+  } catch {}
+}
+
+function detachCurrentRoomKeepWs() {
+  if (app.ws && app.ws.readyState === WebSocket.OPEN && app.roomCode) {
+    app.ws.send(JSON.stringify({ type: 'leave_room' }));
+  }
+  if (app.disconnectTickTimer) {
+    clearInterval(app.disconnectTickTimer);
+    app.disconnectTickTimer = null;
+  }
+  app.disconnectGrace = null;
+  app.roomCode = null;
+  app.playerToken = null;
+  app.signedSnapshot = null;
+  app.penaltyOffer = null;
+  app.matchSummary = null;
+  app.mode = null;
+  clearRoomUrlParam();
+}
+
+function goToMainMenu() {
+  if (app.inQueueWhileSolo || app.queueState !== 'idle') leaveLobbyQueue();
+  if (app.ws && app.ws.readyState === WebSocket.OPEN && app.roomCode) {
+    app.ws.send(JSON.stringify({ type: 'leave_room' }));
+  }
+  disconnectWs();
+  clearRoomUrlParam();
+  cancelPendingAI();
+  clearMoveAnimation();
+  closePenaltyModal();
+  app.screen = 'menu';
+  app.mode = null;
+  render();
+}
+
 /* ---------- Event Binding ---------- */
 function bindDomEvents() {
   document.querySelectorAll('[data-lang]').forEach((btn) => {
@@ -2420,14 +3042,212 @@ function bindDomEvents() {
     render();
   });
 
-  document.getElementById('btn-menu')?.addEventListener('click', () => {
-    disconnectWs();
+  document.getElementById('brand-home')?.addEventListener('click', goToMainMenu);
+  document.getElementById('btn-menu')?.addEventListener('click', goToMainMenu);
+
+  const openLobbyFromUi = () => {
+    if (app.mode === 'multiplayer' && app.roomCode) {
+      detachCurrentRoomKeepWs();
+    } else if (app.inQueueWhileSolo) {
+      cancelPendingAI();
+      clearMoveAnimation();
+      closePenaltyModal();
+      app.inQueueWhileSolo = false;
+      app.mode = null;
+      app.queueState = 'searching';
+      if (app.ws?.readyState === WebSocket.OPEN) {
+        app.ws.send(JSON.stringify({ type: 'queue_set_mode', mode: 'waiting' }));
+      }
+    } else {
+      cancelPendingAI();
+      clearMoveAnimation();
+      closePenaltyModal();
+      app.mode = null;
+    }
+    clearRoomUrlParam();
+    void openLobbyScreen();
+  };
+  document.getElementById('btn-nav-lobby')?.addEventListener('click', openLobbyFromUi);
+  document.getElementById('btn-enter-lobby')?.addEventListener('click', openLobbyFromUi);
+
+  const openLeaderboardFromUi = () => {
+    app.profileModalOpen = false;
+    if (app.roomCode) detachCurrentRoomKeepWs();
+    if (app.inQueueWhileSolo || app.queueState !== 'idle') leaveLobbyQueue();
     cancelPendingAI();
     clearMoveAnimation();
     closePenaltyModal();
-    app.screen = 'menu';
     app.mode = null;
+    clearRoomUrlParam();
+    void openLeaderboardScreen();
+  };
+  document.getElementById('btn-nav-leaderboard')?.addEventListener('click', openLeaderboardFromUi);
+  document.getElementById('btn-landing-leaderboard')?.addEventListener('click', openLeaderboardFromUi);
+  document.getElementById('btn-lobby-to-leaderboard')?.addEventListener('click', openLeaderboardFromUi);
+  document.getElementById('btn-profile-leaderboard')?.addEventListener('click', openLeaderboardFromUi);
+
+  // Google Sign-In buttons
+  ['btn-topbar-signin', 'btn-lobby-signin', 'btn-profile-signin', 'btn-lb-signin', 'btn-postgame-signin'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('click', () => {
+      void handleGoogleSignIn();
+    });
+  });
+
+  // Profile modal open buttons
+  const openProfile = () => {
+    app.profileModalOpen = true;
+    app.nicknameDraft = app.accountProfile?.nickname || '';
+    app.nicknameError = null;
+    app.authError = null;
     render();
+    if (app.authUser) void syncAccountSession();
+  };
+  document.getElementById('btn-open-profile')?.addEventListener('click', openProfile);
+  document.getElementById('btn-lobby-open-profile')?.addEventListener('click', openProfile);
+
+  // Guest name editing in lobby
+  const saveGuestFromInput = () => {
+    const val = document.getElementById('input-guest-name')?.value ?? '';
+    const valid = validateGuestName(val);
+    if (!valid.ok) {
+      app.guestNameError = 'guestNameInvalid';
+      render();
+      return;
+    }
+    app.guestNameError = null;
+    saveGuestName(valid.name);
+    showToast(app.t('guestNameSaved'), 2200);
+    void sendIdentifyOverWs();
+    render();
+  };
+  document.getElementById('btn-save-guest-name')?.addEventListener('click', saveGuestFromInput);
+  document.getElementById('input-guest-name')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') saveGuestFromInput();
+  });
+
+  // Lobby queue controls
+  document.getElementById('btn-find-match')?.addEventListener('click', () => {
+    void joinLobbyQueue();
+  });
+  document.getElementById('btn-cancel-queue')?.addEventListener('click', () => {
+    leaveLobbyQueue();
+    render();
+  });
+  document.getElementById('btn-play-ai-queued')?.addEventListener('click', () => {
+    startSoloWhileQueued();
+  });
+  document.getElementById('btn-leave-bg-queue')?.addEventListener('click', () => {
+    leaveLobbyQueue();
+    render();
+  });
+
+  // Background queue match-ready prompt actions
+  document.getElementById('btn-accept-ready-match')?.addEventListener('click', () => {
+    const resId = app.pendingMatchReady?.reservationId;
+    if (!resId || !app.ws || app.ws.readyState !== WebSocket.OPEN) return;
+    app.ws.send(JSON.stringify({
+      type: 'lobby_match_respond',
+      reservationId: resId,
+      accept: true,
+    }));
+  });
+  document.getElementById('btn-decline-ready-match')?.addEventListener('click', () => {
+    const resId = app.pendingMatchReady?.reservationId;
+    if (resId && app.ws && app.ws.readyState === WebSocket.OPEN) {
+      app.ws.send(JSON.stringify({
+        type: 'lobby_match_respond',
+        reservationId: resId,
+        accept: false,
+      }));
+    }
+    app.pendingMatchReady = null;
+    app.inQueueWhileSolo = false;
+    app.queueState = 'idle';
+    render();
+  });
+
+  // In-match / post-game lobby actions
+  const returnToLobbyFromMatch = () => {
+    cancelPendingAI();
+    clearMoveAnimation();
+    closePenaltyModal();
+    detachCurrentRoomKeepWs();
+    void openLobbyScreen();
+  };
+  document.getElementById('btn-return-lobby-top')?.addEventListener('click', returnToLobbyFromMatch);
+  document.getElementById('btn-post-return-lobby')?.addEventListener('click', returnToLobbyFromMatch);
+  document.getElementById('btn-post-find-new')?.addEventListener('click', () => {
+    cancelPendingAI();
+    clearMoveAnimation();
+    closePenaltyModal();
+    detachCurrentRoomKeepWs();
+    void openLobbyScreen().then(() => joinLobbyQueue());
+  });
+  document.getElementById('btn-post-rematch')?.addEventListener('click', () => {
+    sendWs({ type: 'rematch' });
+  });
+
+  // Profile modal controls
+  const submitNickname = async () => {
+    const inputEl = document.getElementById('input-nickname');
+    const nickname = inputEl ? inputEl.value : app.nicknameDraft;
+    app.nicknameDraft = nickname;
+    app.nicknameSaving = true;
+    app.nicknameError = null;
+    render();
+    const res = await apiFetch('/api/profile/nickname', {
+      method: 'POST',
+      authRequired: true,
+      body: { nickname },
+    });
+    app.nicknameSaving = false;
+    if (res.ok && res.user) {
+      app.accountProfile = res.user;
+      app.accountRank = res.rank ?? app.accountRank;
+      app.nicknameDraft = res.user.nickname;
+      app.nicknameError = null;
+      showToast(app.t('nicknameSavedToast'), 2400);
+      void sendIdentifyOverWs();
+      if (app.screen === 'leaderboard') void refreshLeaderboard();
+      render();
+      return;
+    }
+    const errMap = {
+      NICKNAME_LENGTH: 'nicknameErrorLength',
+      NICKNAME_CHARS: 'nicknameErrorChars',
+      NICKNAME_RESERVED: 'nicknameErrorReserved',
+      NICKNAME_TAKEN: 'nicknameErrorTaken',
+    };
+    app.nicknameError = errMap[res.code] || 'nicknameErrorChars';
+    render();
+  };
+  document.getElementById('input-nickname')?.addEventListener('input', (e) => {
+    app.nicknameDraft = e.target.value;
+  });
+  document.getElementById('input-nickname')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') void submitNickname();
+  });
+  document.getElementById('btn-save-nickname')?.addEventListener('click', () => {
+    void submitNickname();
+  });
+  document.getElementById('btn-sign-out')?.addEventListener('click', async () => {
+    await signOutGoogle();
+    app.authUser = null;
+    app.accountProfile = null;
+    app.accountRank = null;
+    app.profileModalOpen = false;
+    app.nicknameError = null;
+    void sendIdentifyOverWs();
+    if (app.screen === 'leaderboard') void refreshLeaderboard();
+    render();
+  });
+
+  // Leaderboard buttons
+  document.getElementById('btn-lb-refresh')?.addEventListener('click', () => {
+    void refreshLeaderboard();
+  });
+  document.getElementById('btn-lb-to-lobby')?.addEventListener('click', () => {
+    void openLobbyScreen();
   });
 
   // Landing actions
@@ -2438,7 +3258,7 @@ function bindDomEvents() {
     });
   });
 
-  document.getElementById('btn-start-solo')?.addEventListener('click', startSoloGame);
+  document.getElementById('btn-start-solo')?.addEventListener('click', () => startSoloGame());
   document.getElementById('btn-start-aivsai')?.addEventListener('click', startAiVsAiGame);
   document.getElementById('btn-start-tutorial')?.addEventListener('click', () => startTutorial(0));
   document.getElementById('btn-create-room')?.addEventListener('click', createOnlineRoom);
@@ -2512,12 +3332,14 @@ function bindDomEvents() {
     app.legalMovesForSelection = [];
     render();
   });
-  document.getElementById('btn-cancel-sel-top')?.addEventListener('click', () => {
-    app.selectedCard = null;
-    app.selectedSquare = null;
-    app.pushPhase = null;
-    app.legalMovesForSelection = [];
-    render();
+  document.querySelectorAll('#btn-cancel-sel-top').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      app.selectedCard = null;
+      app.selectedSquare = null;
+      app.pushPhase = null;
+      app.legalMovesForSelection = [];
+      render();
+    });
   });
 
   // Lifelines
@@ -2538,12 +3360,14 @@ function bindDomEvents() {
   });
 
   // Penalty settlement
-  document.getElementById('btn-settle-penalty')?.addEventListener('click', () => {
-    if (app.mode === 'multiplayer') {
-      sendWs({ type: 'propose_penalty' });
-    } else {
-      openLocalPenalty('settlement', app.localColor, false);
-    }
+  document.querySelectorAll('#btn-settle-penalty').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (app.mode === 'multiplayer') {
+        sendWs({ type: 'propose_penalty' });
+      } else {
+        openLocalPenalty('settlement', app.localColor, false);
+      }
+    });
   });
   document.getElementById('btn-accept-penalty')?.addEventListener('click', () => {
     sendWs({ type: 'respond_penalty', accept: true });
@@ -2580,6 +3404,9 @@ function bindDomEvents() {
       app.state.status = 'resigned';
       app.state.winner = oppositeColor(app.localColor);
       app.state.winReason = 'resign';
+      if (app.mode === 'solo') {
+        void reportSoloGameIfNeeded();
+      }
       render();
     }
   });
@@ -2621,6 +3448,7 @@ function bindDomEvents() {
       const which = el.dataset.closeModal;
       if (which === 'help') app.helpModalOpen = false;
       if (which === 'lifeline') app.lifelineModal = null;
+      if (which === 'profile') app.profileModalOpen = false;
       render();
     });
   });
@@ -2633,6 +3461,24 @@ function escapeHtml(str) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 }
+
+// Observe Firebase Auth (or localhost test hook) for persistent sessions
+observeAuth(async (user) => {
+  app.authUser = user;
+  app.authError = null;
+  if (user) {
+    await syncAccountSession();
+  } else {
+    app.accountProfile = null;
+    app.accountRank = null;
+    void sendIdentifyOverWs();
+  }
+  if (app.screen === 'leaderboard') {
+    void refreshLeaderboard();
+  } else {
+    render();
+  }
+});
 
 // Auto-join room link if ?room=CODE is present on load
 render();

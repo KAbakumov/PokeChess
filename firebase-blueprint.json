@@ -1,0 +1,137 @@
+{
+  "entities": {
+    "StatsBucket": {
+      "title": "Statistics Bucket",
+      "description": "Win/loss/draw totals for a single mode category.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "games": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+        "wins": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+        "losses": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+        "draws": { "type": "integer", "minimum": 0, "maximum": 1000000 }
+      },
+      "required": ["games", "wins", "losses", "draws"]
+    },
+    "RatingDelta": {
+      "title": "Per-Player Elo Rating Change",
+      "description": "Before/after/delta snapshot for a ranked player.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "before": { "type": "integer", "minimum": 100, "maximum": 10000 },
+        "after": { "type": "integer", "minimum": 100, "maximum": 10000 },
+        "delta": { "type": "integer", "minimum": -200, "maximum": 200 }
+      },
+      "required": ["before", "after", "delta"]
+    },
+    "UserProfile": {
+      "title": "Public Player Profile",
+      "description": "PII-free competitive profile displayed in the lobby, matches, and leaderboard. Written and read exclusively via the trusted Cloud Run backend (Firebase Admin SDK).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "nickname": { "type": "string", "minLength": 3, "maxLength": 20 },
+        "nicknameLower": { "type": "string", "minLength": 3, "maxLength": 20 },
+        "photoURL": { "type": "string", "maxLength": 2048 },
+        "rating": { "type": "integer", "minimum": 100, "maximum": 10000 },
+        "rankedGames": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+        "stats": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "overall": { "$ref": "#/entities/StatsBucket" },
+            "online": { "$ref": "#/entities/StatsBucket" },
+            "vsAi": { "$ref": "#/entities/StatsBucket" },
+            "vsFriends": { "$ref": "#/entities/StatsBucket" }
+          },
+          "required": ["overall", "online", "vsAi", "vsFriends"]
+        },
+        "createdAt": { "type": "integer", "minimum": 0 },
+        "updatedAt": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["uid", "nickname", "nicknameLower", "rating", "rankedGames", "stats", "createdAt", "updatedAt"]
+    },
+    "UserPrivate": {
+      "title": "Private User Metadata",
+      "description": "Owner-only PII separated from public profile discovery. Accessed exclusively via the trusted Cloud Run backend (Firebase Admin SDK).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 320 },
+        "createdAt": { "type": "integer", "minimum": 0 },
+        "updatedAt": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "NicknameLock": {
+      "title": "Nickname Uniqueness Lock",
+      "description": "Maps lowercased nickname to owning UID to guarantee case-insensitive uniqueness.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "nickname": { "type": "string", "minLength": 3, "maxLength": 20 },
+        "updatedAt": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["uid", "nickname", "updatedAt"]
+    },
+    "MatchRecord": {
+      "title": "Completed Match Record",
+      "description": "Immutable record of a completed match across online lobby, friend invite, or vs AI modes. Empty string ('') denotes guest or AI seat for whiteUid/blackUid.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "matchId": { "type": "string", "maxLength": 160 },
+        "category": { "type": "string", "enum": ["online", "vsFriends", "vsAi"] },
+        "ranked": { "type": "boolean" },
+        "whiteUid": { "type": "string", "maxLength": 128 },
+        "blackUid": { "type": "string", "maxLength": 128 },
+        "whiteName": { "type": "string", "maxLength": 64 },
+        "blackName": { "type": "string", "maxLength": 64 },
+        "winnerColor": { "type": "string", "enum": ["w", "b", "draw"] },
+        "reason": { "type": "string", "maxLength": 64 },
+        "outcomes": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "w": { "type": "string", "enum": ["win", "loss", "draw"] },
+            "b": { "type": "string", "enum": ["win", "loss", "draw"] }
+          },
+          "required": ["w", "b"]
+        },
+        "ratingChanges": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "w": { "anyOf": [{ "$ref": "#/entities/RatingDelta" }, { "type": "null" }] },
+            "b": { "anyOf": [{ "$ref": "#/entities/RatingDelta" }, { "type": "null" }] }
+          },
+          "required": ["w", "b"]
+        },
+        "createdAt": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["matchId", "category", "ranked", "whiteUid", "blackUid", "whiteName", "blackName", "winnerColor", "reason", "outcomes", "ratingChanges", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserProfile",
+      "description": "PII-free public player profiles and server-maintained stats/ratings."
+    },
+    "/users_private/{userId}": {
+      "schema": "UserPrivate",
+      "description": "Private email and account metadata."
+    },
+    "/nicknames/{nicknameLower}": {
+      "schema": "NicknameLock",
+      "description": "Unique lowercase nickname reservation records."
+    },
+    "/matches/{matchId}": {
+      "schema": "MatchRecord",
+      "description": "Completed match history records for idempotent stats/Elo adjudication."
+    }
+  }
+}

@@ -16,6 +16,8 @@ tests/
 *.log
 .firebaserc
 firebase-applet-config.json
+firebase-blueprint.json
+firestore.rules
 upload/
 KAbakumov/
 .agents/

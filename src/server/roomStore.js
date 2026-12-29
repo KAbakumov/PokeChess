@@ -62,10 +62,45 @@ function compactPreSnapshot(state) {
   }
 }
 
+function sanitizePlayerMeta(meta) {
+  if (!meta || typeof meta !== 'object') return null;
+  return {
+    uid: meta.uid ? String(meta.uid).slice(0, 128) : null,
+    displayName: String(meta.displayName || 'Guest').slice(0, 32),
+    rating: Number.isFinite(Number(meta.rating)) ? Math.round(Number(meta.rating)) : null,
+    isGuest: Boolean(meta.isGuest ?? !meta.uid),
+  };
+}
+
+function loadRoomFromDisk(r) {
+  return {
+    code: r.code,
+    matchType: r.matchType === 'lobby' ? 'lobby' : 'friend',
+    ranked: Boolean(r.ranked),
+    playerMeta: {
+      w: sanitizePlayerMeta(r.playerMeta?.w),
+      b: sanitizePlayerMeta(r.playerMeta?.b),
+    },
+    currentMatchId: typeof r.currentMatchId === 'string' ? r.currentMatchId : crypto.randomUUID(),
+    recordedMatchId: typeof r.recordedMatchId === 'string' ? r.recordedMatchId : null,
+    matchSummary: r.matchSummary || null,
+    disconnectGrace: null,
+    state: r.state,
+    players: {
+      w: deserializePlayerFromDisk(r.players?.w),
+      b: deserializePlayerFromDisk(r.players?.b),
+    },
+    penalty: r.penalty || null,
+    penaltyOffer: r.penaltyOffer || null,
+    createdAt: r.createdAt || Date.now(),
+    updatedAt: r.updatedAt || Date.now(),
+  };
+}
+
 /**
  * Persistent room manager with HMAC-signed snapshots, atomic disk backup,
- * token-based exact reconnects, and safe reclaim of disconnected seats for
- * mobile/Telegram WebView link reopens that lose localStorage.
+ * token-based exact reconnects, safe reclaim of disconnected seats for
+ * mobile/Telegram WebView link reopens, and lobby matched-room metadata.
  */
 export function createRoomStore({
   storePath = process.env.ROOMS_FILE || path.join(os.tmpdir(), 'pokechess-rooms.json'),
@@ -89,18 +124,7 @@ export function createRoomStore({
       if (Array.isArray(raw.rooms)) {
         for (const r of raw.rooms) {
           if (!r || !r.code || !r.state) continue;
-          rooms.set(r.code, {
-            code: r.code,
-            state: r.state,
-            players: {
-              w: deserializePlayerFromDisk(r.players?.w),
-              b: deserializePlayerFromDisk(r.players?.b),
-            },
-            penalty: r.penalty || null,
-            penaltyOffer: r.penaltyOffer || null,
-            createdAt: r.createdAt || Date.now(),
-            updatedAt: r.updatedAt || Date.now(),
-          });
+          rooms.set(r.code, loadRoomFromDisk(r));
         }
       }
     } catch {
@@ -135,11 +159,17 @@ export function createRoomStore({
       const dir = path.dirname(storePath);
       fs.mkdirSync(dir, { recursive: true });
       const payload = {
-        version: 1,
+        version: 2,
         secret: signSecret,
         savedAt: Date.now(),
         rooms: [...rooms.values()].map((r) => ({
           code: r.code,
+          matchType: r.matchType || 'friend',
+          ranked: Boolean(r.ranked),
+          playerMeta: r.playerMeta || { w: null, b: null },
+          currentMatchId: r.currentMatchId || null,
+          recordedMatchId: r.recordedMatchId || null,
+          matchSummary: r.matchSummary || null,
           state: r.state,
           players: {
             w: serializePlayerForDisk(r.players.w),
@@ -209,12 +239,22 @@ export function createRoomStore({
     return false;
   }
 
-  function createRoom(ws) {
+  function createRoom(ws, hostMeta = null) {
     const code = generateRoomCode();
     const token = generateToken();
     const now = Date.now();
     const room = {
       code,
+      matchType: 'friend',
+      ranked: false,
+      playerMeta: {
+        w: sanitizePlayerMeta(hostMeta),
+        b: null,
+      },
+      currentMatchId: crypto.randomUUID(),
+      recordedMatchId: null,
+      matchSummary: null,
+      disconnectGrace: null,
       state: createInitialState(),
       players: {
         w: { token, tokenHash: hashToken(token), ws, disconnectedAt: null, lastSeenAt: now },
@@ -230,6 +270,38 @@ export function createRoomStore({
     return { room, color: 'w', token };
   }
 
+  function createMatchedRoom({ whiteWs, blackWs, whiteMeta = null, blackMeta = null, ranked = false }) {
+    const code = generateRoomCode();
+    const wToken = generateToken();
+    const bToken = generateToken();
+    const now = Date.now();
+    const room = {
+      code,
+      matchType: 'lobby',
+      ranked: Boolean(ranked),
+      playerMeta: {
+        w: sanitizePlayerMeta(whiteMeta),
+        b: sanitizePlayerMeta(blackMeta),
+      },
+      currentMatchId: crypto.randomUUID(),
+      recordedMatchId: null,
+      matchSummary: null,
+      disconnectGrace: null,
+      state: createInitialState(),
+      players: {
+        w: { token: wToken, tokenHash: hashToken(wToken), ws: whiteWs, disconnectedAt: null, lastSeenAt: now },
+        b: { token: bToken, tokenHash: hashToken(bToken), ws: blackWs, disconnectedAt: null, lastSeenAt: now },
+      },
+      penalty: null,
+      penaltyOffer: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    rooms.set(code, room);
+    persistNow();
+    return { room, tokens: { w: wToken, b: bToken } };
+  }
+
   function rehydrateFromSnapshot(code, verified) {
     const state = cloneState(verified.state, false);
     if (verified.preSnap) {
@@ -242,6 +314,16 @@ export function createRoomStore({
     const now = Date.now();
     const room = {
       code,
+      matchType: verified.matchType === 'lobby' ? 'lobby' : 'friend',
+      ranked: Boolean(verified.ranked),
+      playerMeta: {
+        w: sanitizePlayerMeta(verified.playerMeta?.w),
+        b: sanitizePlayerMeta(verified.playerMeta?.b),
+      },
+      currentMatchId: verified.currentMatchId || crypto.randomUUID(),
+      recordedMatchId: verified.recordedMatchId || null,
+      matchSummary: verified.matchSummary || null,
+      disconnectGrace: null,
       state,
       players: {
         w: verified.tokenHashes?.w
@@ -274,7 +356,7 @@ export function createRoomStore({
     return null;
   }
 
-  function joinRoom({ roomCode, playerToken = null, snapshot = null, ws = null }) {
+  function joinRoom({ roomCode, playerToken = null, snapshot = null, ws = null, playerMeta = null }) {
     const code = String(roomCode || '').trim().toUpperCase();
     if (!code || code.length < 4) {
       return { ok: false, code: 'ROOM_NOT_FOUND' };
@@ -293,6 +375,7 @@ export function createRoomStore({
     }
 
     const now = Date.now();
+    if (!room.playerMeta) room.playerMeta = { w: null, b: null };
 
     // 1. Exact token match (same browser, cookie, or post-restart snapshot hash match)
     for (const color of ['w', 'b']) {
@@ -304,6 +387,7 @@ export function createRoomStore({
         seat.ws = ws;
         seat.disconnectedAt = null;
         seat.lastSeenAt = now;
+        if (playerMeta) room.playerMeta[color] = sanitizePlayerMeta(playerMeta);
         room.updatedAt = now;
         schedulePersist();
         return { ok: true, room, color, token: playerToken, reclaimed: true, replacedWs };
@@ -321,6 +405,7 @@ export function createRoomStore({
           disconnectedAt: null,
           lastSeenAt: now,
         };
+        if (playerMeta) room.playerMeta[color] = sanitizePlayerMeta(playerMeta);
         room.updatedAt = now;
         persistNow();
         return { ok: true, room, color, token, reclaimed: false, replacedWs: null };
@@ -340,6 +425,9 @@ export function createRoomStore({
         disconnectedAt: null,
         lastSeenAt: now,
       };
+      if (playerMeta && !room.playerMeta[reclaimColor]?.uid) {
+        room.playerMeta[reclaimColor] = sanitizePlayerMeta(playerMeta);
+      }
       room.updatedAt = now;
       persistNow();
       return { ok: true, room, color: reclaimColor, token, reclaimed: true, replacedWs };
@@ -370,8 +458,20 @@ export function createRoomStore({
       wJoined: Boolean(room.players.w),
       bJoined: Boolean(room.players.b),
     };
+    const matchType = room.matchType || 'friend';
+    const ranked = Boolean(room.ranked);
+    const playerMeta = {
+      w: sanitizePlayerMeta(room.playerMeta?.w),
+      b: sanitizePlayerMeta(room.playerMeta?.b),
+    };
     const snapshot = signSnapshot({
       code: room.code,
+      matchType,
+      ranked,
+      playerMeta,
+      currentMatchId: room.currentMatchId || null,
+      recordedMatchId: room.recordedMatchId || null,
+      matchSummary: room.matchSummary || null,
       state: statePublic,
       hasPreSnap: Boolean(room.state.preLastMoveSnapshot),
       preSnap: compactPreSnapshot(room.state),
@@ -386,6 +486,11 @@ export function createRoomStore({
     return {
       type: 'room_state',
       roomCode: room.code,
+      matchType,
+      ranked,
+      playerMeta,
+      matchSummary: room.matchSummary || null,
+      disconnectGrace: room.disconnectGrace || null,
       state: statePublic,
       presence,
       penalty: room.penalty,
@@ -395,12 +500,39 @@ export function createRoomStore({
     };
   }
 
+  function getActiveMatchesCount() {
+    let count = 0;
+    for (const r of rooms.values()) {
+      const active = r.state?.status === 'active' || r.state?.status === 'check';
+      if (active && (isOpenWs(r.players.w?.ws) || isOpenWs(r.players.b?.ws))) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function updateUserMeta(uid, updates = {}) {
+    if (!uid) return;
+    for (const r of rooms.values()) {
+      for (const color of ['w', 'b']) {
+        const meta = r.playerMeta?.[color];
+        if (meta && meta.uid === uid) {
+          if (typeof updates.displayName === 'string') meta.displayName = updates.displayName.slice(0, 32);
+          if (Number.isFinite(Number(updates.rating))) meta.rating = Math.round(Number(updates.rating));
+        }
+      }
+    }
+  }
+
   return {
     rooms,
     createRoom,
+    createMatchedRoom,
     joinRoom,
     handleDisconnect,
     getRoomPayload,
+    getActiveMatchesCount,
+    updateUserMeta,
     signSnapshot,
     verifySnapshot,
     persistNow,

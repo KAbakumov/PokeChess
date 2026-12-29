@@ -82,9 +82,12 @@ Matches end with **Checkmate**, resignation, or a **Penalty Series** settlement.
 
 ## Game Modes
 
+- **Online Lobby & Matchmaking** — Enter a live matchmaking queue as a **signed-in player** or **guest** (auto-assigned `Guest_XXXX` or custom session name). If no opponent is waiting, jump into **Play vs AI While Waiting** while staying queued — when another human joins, a non-intrusive prompt lets you switch straight into the live match (`Join Match`) or keep playing AI. Includes mid-game disconnect grace forfeit plus post-game **Find New Match**, **Rematch**, and **Return to Lobby** actions.
+- **Google Login, Profile & Persistent Statistics** — Optional **Sign in with Google** unlocks unique custom nicknames (English/Russian letters, digits, spaces, `_`, `-`, 3–20 chars) and persists every completed match across **Overall Totals**, **Online Lobby**, **vs. AI** (including fallback AI games), and **vs. Friends (Invite Link)**. Guests can still access every mode and view the Leaderboard.
+- **Competitive Elo Ranking & Top Players Leaderboard** — Signed-in accounts start at **1200 Elo** (`K=32`, floor `100`). Only **Online Lobby matches between two signed-in players** update Elo ratings (showing deltas like `+16` / `-16` post-game); guest, friend-link, and AI matches remain unranked. The **Leaderboard** displays rank, nickname, rating, online W/L, win rate, and games played, highlighting and pinning your own standing when signed in.
 - **Single Player vs AI** — Play against the Pokémon-aware AI (`Standard` and `Master` difficulty levels) with smooth animated piece moves, skills, and lifelines. AI players use **`50:50`**, **`Contest Move`**, and all 5 Pokémon abilities (AI players do **not** have `Call a Friend`, since they are already AI; the human player's **Call a Friend** button shares the same core search engine).
 - **Watch AI vs AI** — Spectate two Pokémon-aware AIs battling each other with **smooth move animations**, a calm configurable move delay (`1.5s`, `2.5s`, `4.0s`), **Pause / Resume**, **Step Next Move**, live lifeline indicators (`50:50` and `Contest Move`), and automated 3D Chapayev Penalty shootouts on contests or deadlocks.
-- **Play with a Friend (Online Multiplayer)** — Create a private room and share the generated `/?room=CODE` link. Synced over WebSockets with **no time limit** and signed snapshot persistence for seamless reconnects.
+- **Play with a Friend (Online Multiplayer)** — Create a private room and share the generated `/?room=CODE` link. Synced over WebSockets with **no time limit** and persistent snapshot/token storage for seamless reconnects (including mobile WebView tabs).
 - **Interactive Tutorial** — A 6-stage hands-on walkthrough covering Pokémon deployment, HP & chain lightning, Charmander L-shape fire, mud & Graveler push, lifelines, and 3D Penalty.
 - **3D Penalty Practice** — Jump straight into the Chapayev physics shootout anytime.
 
@@ -92,7 +95,7 @@ Matches end with **Checkmate**, resignation, or a **Penalty Series** settlement.
 
 ## Cloud Run Environments (`dev` vs `prod`) & Deployment Policy
 
-PokéChess Arena runs on **two separate Google Cloud Run services** in project `zen-proxy-63zd3` (`us-east1`):
+PokéChess Arena runs on **two separate Google Cloud Run services** in project `zen-proxy-63zd3` (`us-east1`), backed by **Firebase Authentication (Google Sign-In)** and **Firestore Enterprise (`pokechess-arena-db`)** accessed exclusively server-side via Firebase Admin SDK (`firestore.rules` denies all direct client reads/writes):
 
 | Environment | Cloud Run Service | URL | Purpose |
 | --- | --- | --- | --- |
@@ -113,10 +116,11 @@ PokéChess Arena runs on **two separate Google Cloud Run services** in project `
      --billing-project="zen-proxy-63zd3" \
      --source . --no-build --base-image=nodejs22 --run-upload \
      --region=us-east1 --allow-unauthenticated \
-     --set-env-vars APP_ENV=dev \
+     --set-env-vars APP_ENV=dev,FIRESTORE_DATABASE_ID=pokechess-arena-db,ROOM_SECRET=<secret>,FIREBASE_API_KEY=<key>,FIREBASE_AUTH_DOMAIN=<domain>,FIREBASE_PROJECT_ID=<project>,FIREBASE_APP_ID=<app-id>,FIREBASE_STORAGE_BUCKET=<bucket>,FIREBASE_MESSAGING_SENDER_ID=<sender-id> \
      --max=1 --no-cpu-boost \
      --labels=managed-by=antigravity --quiet
    ```
+   > **Security Note:** Never commit API keys, secrets, or `firebase-applet-config.json` to this public repository. All Firebase config and `ROOM_SECRET` values are injected via Cloud Run environment variables and served to the browser at runtime via `GET /api/firebase-config`.
 3. Only when explicitly promoting a verified `dev` build to production, target `pokechess-arena` (omitting `APP_ENV=dev`).
 
 ---
@@ -131,11 +135,14 @@ PokéChess Arena runs on **two separate Google Cloud Run services** in project `
 # Install dependencies
 npm install
 
-# Run automated rule & Depth-10 AI tests
+# Run automated rule, accounts/Elo, lobby & Depth-10 AI tests
 npm test
 
 # Run Playwright 2-browser multiplayer E2E test suite
 npm run test:e2e
+
+# Run Playwright 2-browser Online Lobby, Accounts, Elo & Leaderboard E2E suite
+npm run test:e2e:lobby
 
 # Start Vite dev server (proxies /ws and /api to port 8080)
 npm run dev
@@ -153,13 +160,22 @@ npm start
 
 ```text
 ├── index.html                  # Entry HTML, mobile viewport, favicon & fonts
-├── server.js                   # Express static server + authoritative WebSocket rooms
+├── server.js                   # Express REST APIs (/api/firebase-config, etc.) + authoritative WS lobby & rooms
 ├── vite.config.js              # Vite bundler & dev proxy configuration
+├── firebase-blueprint.json     # Firestore data schema blueprint
+├── firestore.rules             # Strict deny-all client rules (server-side Admin SDK access)
 ├── AGENTS.md                   # Repo agent guidelines (dev-only deploys & AI decoupling)
 ├── .agents/rules/              # Always-on Antigravity workspace rules
 ├── public/assets/              # Bespoke illustrated artwork for the 5 Pokémon cards
 ├── src/
-│   ├── main.js                 # UI controller, move animations, AI vs AI, separate workers & modals
+│   ├── main.js                 # UI controller, lobby/account flows, animations, workers & modals
+│   ├── auth/firebaseClient.js  # Browser Google Sign-In popup wrapper (Firebase Auth)
+│   ├── shared/accountRules.js  # Pure nickname, guest name, stats & Elo rating rules
+│   ├── server/
+│   │   ├── accountStore.js     # Dual-backend Firestore Enterprise / file account & Elo store
+│   │   ├── lobbyManager.js     # Matchmaking queue, AI fallback & opponent-ready reservations
+│   │   └── roomStore.js        # Persistent room store with reconnect tokens & match metadata
+│   ├── ui/communityViews.js    # Online Lobby, Profile/Stats modal & Leaderboard views
 │   ├── assets/piecesSvg.js     # Inline SVG chess pieces, Pokémon tokens & lifeline icons
 │   ├── audio/sfx.js            # Web Audio API sound effects synthesizer
 │   ├── engine/
@@ -171,11 +187,13 @@ npm start
 │   │   ├── moveAnimation.js    # Pure animation descriptor helper for moves & Pokémon skills
 │   │   └── aiWorker.js         # Web Worker dispatching ai_turn and call_friend tasks
 │   ├── i18n/translations.js    # Complete English & Russian dictionary + cookie persistence
-│   ├── penalty/penalty3d.js    # Three.js 3D Chapayev physics mini-game (+ 2D fallback)
-│   ├── styles/index.css        # Responsive tabletop theme, piece animations & spectator UI
+│   ├── penalty/
+│   │   ├── penalty3d.js        # Three.js 3D Chapayev physics mini-game (+ 2D fallback)
+│   │   └── suddenDeath.js      # Sudden-death extra pawn snapshot logic
+│   ├── styles/index.css        # Responsive tabletop theme, lobby, profile, leaderboard & animations
 │   └── tutorial/
 │       └── tutorialController.js # 6-stage interactive playable tutorial
-└── tests/                      # Comprehensive node:test edge-case suite
+└── tests/                      # Comprehensive node:test & Playwright E2E suites
     ├── chess-rules.test.js     # Standard chess, HP, castling, en passant, pins, mate/stalemate
     ├── pokemon-rules.test.js   # Deploy, Jigglypuff, Graveler, Grimer, Pikachu, Charmander
     ├── pokemon-interactions.test.js # Pairwise cross-interaction matrix across all skills
@@ -184,5 +202,9 @@ npm start
     ├── ai-search.test.js       # Tactical chain awareness, freeze handling & Depth-10+ search
     ├── ai-lifelines-skills.test.js # Decoupled AI, 50:50/Contest, all 5 Pokémon skills & settlement
     ├── ai-regressions.test.js  # Stall, hardMaxTimeMs, worker, contest, 16-ply AIvAI & anim regressions
-    └── e2e/multiplayer.e2e.mjs   # Playwright 2-browser multiplayer E2E suite (moves, Pokémon, lifelines, checkmate)
+    ├── accounts-ranking.test.js# Nickname validation, Elo math, ranked/unranked integrity & leaderboard
+    ├── lobby-matchmaking.test.js # Queue pairing, self-match guard, AI fallback & cancel recovery
+    └── e2e/
+        ├── multiplayer.e2e.mjs # Playwright 2-browser multiplayer E2E suite
+        └── lobby-accounts.e2e.mjs # Playwright 2-browser lobby, accounts, Elo, stats & leaderboard E2E
 ```

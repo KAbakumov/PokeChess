@@ -1,0 +1,37 @@
+rules_version = '2';
+
+// Assumed Data Model (matches firebase-blueprint.json):
+// - /users/{userId}: PII-free public profile (uid, nickname, nicknameLower, photoURL, rating, rankedGames, stats, createdAt, updatedAt).
+// - /users_private/{userId}: private PII metadata (uid, email, createdAt, updatedAt).
+// - /nicknames/{nicknameLower}: case-insensitive nickname uniqueness lock (uid, nickname, updatedAt).
+// - /matches/{matchId}: completed match records (matchId, category, ranked, whiteUid, blackUid, whiteName, blackName, winnerColor, reason, outcomes, ratingChanges, createdAt).
+//
+// Access Matrix (strictly backend-adjudicated via Firebase Admin SDK on Cloud Run):
+// - The browser frontend uses Firebase Auth (Google Sign-In) only and performs ZERO direct Firestore reads or writes.
+// - All reads/writes (profiles, nickname updates, leaderboard for guests and signed-in users, match stats, Elo ratings, Contest rollback)
+//   are verified and executed exclusively by the trusted Express + WebSocket server via Firebase Admin SDK (which bypasses rules).
+// - Therefore all direct client access across every collection is explicitly denied by default.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{userId} {
+      allow read, write: if false;
+    }
+
+    match /users_private/{userId} {
+      allow read, write: if false;
+    }
+
+    match /nicknames/{nicknameLower} {
+      allow read, write: if false;
+    }
+
+    match /matches/{matchId} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
