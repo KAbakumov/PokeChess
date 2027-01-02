@@ -18,6 +18,13 @@ import {
   createInitialPawnsSnapshot,
   sanitizePawnSnapshotList,
 } from './src/penalty/suddenDeath.js';
+import {
+  DEFAULT_TIME_CONTROL,
+  commitClock,
+  createClock,
+  pauseClock,
+  startClockFor,
+} from './src/engine/gameClock.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -194,9 +201,32 @@ function advancePenaltyAfterShot(penalty, scored, nextKingX, nextKingZ, shooterP
   return penalty;
 }
 
+function enforceRoomTimeout(room, now = Date.now()) {
+  if (!room || !room.clock) return false;
+  if (room.state.winner) return false;
+  const { flaggedColor } = commitClock(room.clock, now);
+  if (!flaggedColor) return false;
+  room.penalty = null;
+  room.penaltyOffer = null;
+  room.state.status = 'timeout';
+  room.state.winner = oppositeColor(flaggedColor);
+  room.state.winReason = 'timeout';
+  room.state.pendingContestOffer = false;
+  room.updatedAt = now;
+  store.schedulePersist();
+  broadcast(room, {
+    type: 'timeout_event',
+    loser: flaggedColor,
+    winner: room.state.winner,
+  });
+  broadcast(room, getRoomPayload(room));
+  return true;
+}
+
 function finalizePenaltyOnRoom(room) {
   const pen = room.penalty;
   if (!pen || !pen.winner) return;
+  const now = Date.now();
 
   if (pen.reason === 'contest') {
     const challenger = pen.initiatedBy;
@@ -209,11 +239,19 @@ function finalizePenaltyOnRoom(room) {
       winner: pen.winner,
       scores: pen.scores,
     });
+    if (room.clock && (room.state.status === 'active' || room.state.status === 'check')) {
+      startClockFor(room.clock, room.state.turn, now, 350);
+    } else if (room.clock) {
+      pauseClock(room.clock, now, 'gameover');
+    }
   } else {
     room.state.status = 'penalty_win';
     room.state.winner = pen.winner;
     room.state.winReason = 'penalty';
     room.state.pendingContestOffer = false;
+    if (room.clock) {
+      pauseClock(room.clock, now, 'gameover');
+    }
     broadcast(room, {
       type: 'settlement_resolved',
       winner: pen.winner,
@@ -222,6 +260,8 @@ function finalizePenaltyOnRoom(room) {
   }
   room.penalty = null;
   room.penaltyOffer = null;
+  room.updatedAt = now;
+  store.schedulePersist();
   broadcast(room, getRoomPayload(room));
 }
 
@@ -246,7 +286,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'create_room') {
-      const { room, color, token } = store.createRoom(ws);
+      const { room, color, token } = store.createRoom(ws, msg.timeControl);
       boundRoom = room;
       boundColor = color;
       send(ws, { type: 'room_joined', roomCode: room.code, color, playerToken: token, reclaimed: false });
@@ -270,6 +310,19 @@ wss.on('connection', (ws) => {
       }
       boundRoom = joined.room;
       boundColor = joined.color;
+      // Start the clock once both players are seated in an active game
+      if (
+        boundRoom.clock &&
+        boundRoom.players.w &&
+        boundRoom.players.b &&
+        !boundRoom.clock.activeColor &&
+        boundRoom.clock.pauseReason === 'waiting' &&
+        (boundRoom.state.status === 'active' || boundRoom.state.status === 'check') &&
+        !boundRoom.penalty
+      ) {
+        startClockFor(boundRoom.clock, boundRoom.state.turn, Date.now(), 0);
+        store.schedulePersist();
+      }
       send(ws, {
         type: 'room_joined',
         roomCode: joined.room.code,
@@ -294,6 +347,9 @@ wss.on('connection', (ws) => {
         send(ws, { type: 'error', code: 'NOT_YOUR_TURN' });
         return;
       }
+      if (enforceRoomTimeout(boundRoom)) {
+        return;
+      }
       const res = commitMove(boundRoom.state, msg.move);
       if (!res.ok) {
         send(ws, { type: 'error', code: res.error || 'ILLEGAL_MOVE' });
@@ -301,6 +357,15 @@ wss.on('connection', (ws) => {
       }
       boundRoom.state = res.state;
       boundRoom.penaltyOffer = null;
+      const now = Date.now();
+      if (boundRoom.clock) {
+        if (boundRoom.state.status === 'active' || boundRoom.state.status === 'check') {
+          // Pause while piece flight animation plays (580ms dramatic + 25ms settle)
+          startClockFor(boundRoom.clock, boundRoom.state.turn, now, 605);
+        } else {
+          pauseClock(boundRoom.clock, now, 'gameover');
+        }
+      }
       broadcast(boundRoom, {
         type: 'move_applied',
         move: res.move,
@@ -316,6 +381,7 @@ wss.on('connection', (ws) => {
       if (boundRoom.penalty) return;
 
       if (kind === 'fiftyFifty') {
+        if (enforceRoomTimeout(boundRoom)) return;
         const res = applyFiftyFifty(boundRoom.state, boundColor);
         if (!res.ok) {
           send(ws, { type: 'error', code: res.error });
@@ -333,6 +399,7 @@ wss.on('connection', (ws) => {
       }
 
       if (kind === 'callFriend') {
+        if (enforceRoomTimeout(boundRoom)) return;
         if (
           (boundRoom.state.status !== 'active' && boundRoom.state.status !== 'check') ||
           boundRoom.state.turn !== boundColor ||
@@ -358,6 +425,10 @@ wss.on('connection', (ws) => {
           return;
         }
         boundRoom.penalty = createPenaltySession('contest', boundColor, boundColor);
+        if (boundRoom.clock) {
+          // Wait 450ms for 3D penalty modal mount before starting shooter's clock
+          startClockFor(boundRoom.clock, boundColor, Date.now(), 450);
+        }
         broadcast(boundRoom, {
           type: 'lifeline_event',
           lifeline: 'contest',
@@ -385,6 +456,9 @@ wss.on('connection', (ws) => {
         const initiator = boundRoom.penaltyOffer.from;
         boundRoom.penaltyOffer = null;
         boundRoom.penalty = createPenaltySession('settlement', initiator, initiator);
+        if (boundRoom.clock) {
+          startClockFor(boundRoom.clock, initiator, Date.now(), 450);
+        }
       } else {
         boundRoom.penaltyOffer = null;
       }
@@ -395,6 +469,13 @@ wss.on('connection', (ws) => {
     if (msg.type === 'penalty_shot_launch') {
       const pen = boundRoom.penalty;
       if (!pen || !pen.active || pen.currentShooter !== boundColor) return;
+      if (enforceRoomTimeout(boundRoom)) return;
+      // Immediately pause clock while the 3D pawn shot physics animation plays
+      if (boundRoom.clock) {
+        const now = Date.now();
+        pauseClock(boundRoom.clock, now, 'penalty_flight');
+        broadcast(boundRoom, { type: 'clock_sync', clock: boundRoom.clock, serverNow: now });
+      }
       broadcast(boundRoom, {
         type: 'penalty_shot_replay',
         shooter: boundColor,
@@ -414,14 +495,27 @@ wss.on('connection', (ws) => {
     if (msg.type === 'penalty_shot_result') {
       const pen = boundRoom.penalty;
       if (!pen || !pen.active || pen.currentShooter !== boundColor) return;
+      const prevStage = pen.turnStage;
+      const prevRound = pen.round;
       const kx = typeof msg.kingX === 'number' ? msg.kingX : undefined;
       const kz = typeof msg.kingZ === 'number' ? msg.kingZ : undefined;
       advancePenaltyAfterShot(pen, Boolean(msg.scored), kx, kz, msg.pawns);
+      const now = Date.now();
+      if (boundRoom.clock) {
+        if (pen.phase === 'done') {
+          pauseClock(boundRoom.clock, now, 'penalty_transition');
+        } else {
+          const switchedBatch = pen.turnStage !== prevStage || pen.round !== prevRound;
+          startClockFor(boundRoom.clock, pen.currentShooter, now, switchedBatch ? 650 : 0);
+        }
+      }
       broadcast(boundRoom, {
         type: 'penalty_shot_scored',
         shooter: boundColor,
         scored: Boolean(msg.scored),
         penalty: pen,
+        clock: boundRoom.clock,
+        serverNow: now,
       });
       if (pen.phase === 'done') {
         setTimeout(() => {
@@ -441,6 +535,7 @@ wss.on('connection', (ws) => {
       boundRoom.state.winner = oppositeColor(boundColor);
       boundRoom.state.winReason = 'resign';
       boundRoom.penalty = null;
+      if (boundRoom.clock) pauseClock(boundRoom.clock, Date.now(), 'gameover');
       broadcast(boundRoom, getRoomPayload(boundRoom));
       return;
     }
@@ -449,6 +544,10 @@ wss.on('connection', (ws) => {
       boundRoom.state = createInitialState();
       boundRoom.penalty = null;
       boundRoom.penaltyOffer = null;
+      boundRoom.clock = createClock(boundRoom.clock?.controlId || DEFAULT_TIME_CONTROL);
+      if (boundRoom.players.w && boundRoom.players.b) {
+        startClockFor(boundRoom.clock, 'w', Date.now(), 0);
+      }
       broadcast(boundRoom, { type: 'rematch_started' });
       broadcast(boundRoom, getRoomPayload(boundRoom));
     }
@@ -461,6 +560,23 @@ wss.on('connection', (ws) => {
   });
 });
 
+// Check active room clocks every 250ms for authoritative timeout detection
+const clockTimer = setInterval(() => {
+  const now = Date.now();
+  for (const room of rooms.values()) {
+    if (
+      room.clock &&
+      room.clock.activeColor &&
+      typeof room.clock.runningSince === 'number' &&
+      now >= room.clock.runningSince &&
+      !room.state.winner
+    ) {
+      enforceRoomTimeout(room, now);
+    }
+  }
+}, 250);
+if (typeof clockTimer.unref === 'function') clockTimer.unref();
+
 // 15s ping/pong keepalive so closed mobile/Telegram tabs release seats promptly
 const pingTimer = setInterval(() => {
   wss.clients.forEach((ws) => {
@@ -470,7 +586,10 @@ const pingTimer = setInterval(() => {
   });
 }, 15000);
 
-wss.on('close', () => clearInterval(pingTimer));
+wss.on('close', () => {
+  clearInterval(pingTimer);
+  clearInterval(clockTimer);
+});
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {

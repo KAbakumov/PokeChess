@@ -27,6 +27,17 @@ import { AI_AVAILABLE_LIFELINES } from './engine/aiPlayer.js';
 import AIWorker from './engine/aiWorker.js?worker&inline';
 import { handleWorkerTask } from './engine/aiWorker.js';
 import { computeMoveAnimation } from './engine/moveAnimation.js';
+import {
+  DEFAULT_TIME_CONTROL,
+  TIME_CONTROLS,
+  TIME_CONTROL_ORDER,
+  commitClock,
+  createClock,
+  getClockDisplayState,
+  normalizeTimeControl,
+  pauseClock,
+  startClockFor,
+} from './engine/gameClock.js';
 import { renderLifelineIcon, renderPieceSvg } from './assets/piecesSvg.js';
 import { getSavedLanguage, makeTranslator, saveLanguage } from './i18n/translations.js';
 import { Penalty3D } from './penalty/penalty3d.js';
@@ -166,8 +177,148 @@ const app = {
   penaltySession: null,
   penaltyController: null,
   penaltyMessage: '',
+
+  // Time Controls & Turn/Penalty Clocks (paused during animations)
+  timeControl: loadSavedTimeControl(),
+  clock: null,
+  serverClockOffset: 0,
+  clockTickTimer: null,
 };
 app.t = makeTranslator(app.lang);
+
+function loadSavedTimeControl() {
+  try {
+    const saved = localStorage.getItem('pokechess_tc');
+    if (saved) return normalizeTimeControl(saved);
+  } catch {}
+  return DEFAULT_TIME_CONTROL;
+}
+
+function saveTimeControl(id) {
+  const valid = normalizeTimeControl(id);
+  try { localStorage.setItem('pokechess_tc', valid); } catch {}
+  return valid;
+}
+
+function getSyncedNow() {
+  return Date.now() + (app.mode === 'multiplayer' ? app.serverClockOffset : 0);
+}
+
+function stopClockTicker() {
+  if (app.clockTickTimer) {
+    clearInterval(app.clockTickTimer);
+    app.clockTickTimer = null;
+  }
+}
+
+function updateClockElementsInPlace() {
+  if (!app.clock) return;
+  const now = getSyncedNow();
+  for (const color of ['w', 'b']) {
+    const info = getClockDisplayState(app.clock, color, now);
+    document.querySelectorAll(`[data-clock-color="${color}"]`).forEach((el) => {
+      const icon = info.isPaused ? '⏸' : '⏱';
+      el.textContent = `${icon} ${info.text}`;
+      el.classList.toggle('running', info.isRunning);
+      el.classList.toggle('paused', info.isPaused);
+      el.classList.toggle('low', info.isLow && !info.isCritical);
+      el.classList.toggle('critical', info.isCritical);
+      el.classList.toggle('flagged', info.isFlagged);
+    });
+    document.querySelectorAll(`[data-penalty-clock="${color}"]`).forEach((el) => {
+      const icon = info.isPaused ? '⏸' : '⏱';
+      el.textContent = `${icon} ${info.text}`;
+      el.classList.toggle('low', info.isLow && !info.isCritical);
+      el.classList.toggle('critical', info.isCritical);
+      el.classList.toggle('flagged', info.isFlagged);
+    });
+  }
+}
+
+function handleLocalClockTimeout(flaggedColor) {
+  if (!flaggedColor || app.mode !== 'solo' || app.state.winner) return;
+  cancelPendingAI();
+  clearMoveAnimation();
+  if (app.penaltyOpen) closePenaltyModal();
+  app.state.status = 'timeout';
+  app.state.winner = oppositeColor(flaggedColor);
+  app.state.winReason = 'timeout';
+  app.state.pendingContestOffer = false;
+  showToast(
+    app.t(flaggedColor === app.localColor ? 'timeoutLostToast' : 'timeoutWonToast'),
+    4200,
+  );
+  stopClockTicker();
+  render();
+}
+
+function ensureClockTicker() {
+  if (app.clockTickTimer) return;
+  app.clockTickTimer = setInterval(() => {
+    if (!app.clock) {
+      stopClockTicker();
+      return;
+    }
+    if (app.mode === 'solo' && !app.state.winner) {
+      const { flaggedColor } = commitClock(app.clock, Date.now());
+      if (flaggedColor) {
+        handleLocalClockTimeout(flaggedColor);
+        return;
+      }
+    }
+    updateClockElementsInPlace();
+  }, 100);
+}
+
+function renderClockBadgeHtml(color) {
+  if (!app.clock) return '';
+  const info = getClockDisplayState(app.clock, color, getSyncedNow());
+  const classes = [
+    'clock-badge',
+    info.isRunning ? 'running' : '',
+    info.isPaused ? 'paused' : '',
+    info.isLow && !info.isCritical ? 'low' : '',
+    info.isCritical ? 'critical' : '',
+    info.isFlagged ? 'flagged' : '',
+  ].filter(Boolean).join(' ');
+  const icon = info.isPaused ? '⏸' : '⏱';
+  return `<span class="${classes}" data-clock-color="${color}" aria-label="Clock ${color}">${icon} ${escapeHtml(info.text)}</span>`;
+}
+
+function renderTimeControlSelector() {
+  const labelMap = {
+    speedrun: 'tcShortSpeedrun',
+    blitz: 'tcShortBlitz',
+    five: 'tcShortFive',
+    normal: 'tcShortNormal',
+  };
+  const titleMap = {
+    speedrun: 'tcSpeedrun',
+    blitz: 'tcBlitz',
+    five: 'tcFive',
+    normal: 'tcNormal',
+  };
+  return `
+    <div class="tc-label">${escapeHtml(app.t('timeControlLabel'))}</div>
+    <div class="tc-row" role="group" aria-label="${escapeHtml(app.t('timeControlLabel'))}">
+      ${TIME_CONTROL_ORDER.map((id) => {
+        const ctrl = TIME_CONTROLS[id];
+        return `<button type="button" class="tc-chip ${app.timeControl === id ? 'active' : ''}" data-tc="${id}" title="${escapeHtml(app.t(titleMap[id]))}">${ctrl.icon} ${escapeHtml(app.t(labelMap[id]))}</button>`;
+      }).join('')}
+    </div>
+  `;
+}
+
+function timeControlRoomLabel(controlId) {
+  const ctrl = TIME_CONTROLS[normalizeTimeControl(controlId)];
+  const map = {
+    speedrun: 'tcSpeedrun',
+    blitz: 'tcBlitz',
+    five: 'tcFive',
+    normal: 'tcNormal',
+  };
+  return `${ctrl.icon} ${app.t(map[ctrl.id])}`;
+}
 
 function isColorControlledByAI(color) {
   return app.mode === 'aivsai' || (app.mode === 'solo' && color !== app.localColor);
@@ -237,6 +388,18 @@ function startMoveAnimation(preBoard, move, events, { dramatic = false } = {}) {
   };
   app.moveAnimTimer = setTimeout(() => {
     clearMoveAnimation();
+    if (
+      app.mode === 'solo' &&
+      app.clock &&
+      !app.penaltyOpen &&
+      !app.aiPlayerBusy &&
+      app.state.turn === app.localColor &&
+      (app.state.status === 'active' || app.state.status === 'check') &&
+      app.clock.pauseReason === 'animation'
+    ) {
+      startClockFor(app.clock, app.localColor, Date.now(), 0);
+      updateClockElementsInPlace();
+    }
   }, desc.duration + 25);
 }
 
@@ -401,6 +564,7 @@ function handleAIPlayerWorkerMessage(e) {
     const res = applyFiftyFifty(app.state, aiColor);
     if (res.ok) {
       app.state = res.state;
+      if (app.mode === 'solo' && app.clock) pauseClock(app.clock, Date.now(), 'animation');
       playFreeze();
       const msg = app.t('aiUsedFiftyFifty', {
         side: sideDisplayName(aiColor),
@@ -418,6 +582,7 @@ function handleAIPlayerWorkerMessage(e) {
   }
 
   if (data.action === 'move' && data.move) {
+    if (app.mode === 'solo' && app.clock) pauseClock(app.clock, Date.now(), 'animation');
     const elapsed = performance.now() - (app.aiSearchStartedAt || 0);
     const waitMs = Math.max(0, 240 - elapsed);
     if (waitMs > 16) {
@@ -502,10 +667,14 @@ function startSoloGame() {
   disconnectWs();
   cancelPendingAI();
   clearMoveAnimation();
+  stopClockTicker();
   app.mode = 'solo';
   app.screen = 'game';
   app.localColor = 'w';
   app.state = createInitialState();
+  app.clock = createClock(app.timeControl);
+  startClockFor(app.clock, 'w', Date.now(), 0);
+  ensureClockTicker();
   app.selectedSquare = null;
   app.selectedCard = null;
   app.pushPhase = null;
@@ -521,6 +690,8 @@ function startAiVsAiGame() {
   disconnectWs();
   cancelPendingAI();
   clearMoveAnimation();
+  stopClockTicker();
+  app.clock = null;
   app.mode = 'aivsai';
   app.screen = 'game';
   app.localColor = 'w';
@@ -543,6 +714,8 @@ function startTutorial(stageIdx = 0) {
   disconnectWs();
   cancelPendingAI();
   clearMoveAnimation();
+  stopClockTicker();
+  app.clock = null;
   app.mode = 'tutorial';
   app.screen = 'game';
   app.localColor = 'w';
@@ -570,6 +743,16 @@ function executeLocalMove(move, isAI = false) {
     return;
   }
 
+  // Commit mover's elapsed time & pause during piece flight animation
+  if (app.mode === 'solo' && app.clock) {
+    if (res.state.status === 'active' || res.state.status === 'check') {
+      pauseClock(app.clock, Date.now(), 'animation');
+    } else {
+      pauseClock(app.clock, Date.now(), 'gameover');
+      stopClockTicker();
+    }
+  }
+
   startMoveAnimation(preBoard, res.move, res.events, { dramatic: isAI || app.mode === 'aivsai' });
   app.state = res.state;
   app.selectedSquare = null;
@@ -581,6 +764,18 @@ function executeLocalMove(move, isAI = false) {
 
   triggerMoveVfx(res.move, res.events);
   render();
+
+  // If no move animation was spawned for a human turn, resume immediately
+  if (
+    app.mode === 'solo' &&
+    app.clock &&
+    !app.moveAnim &&
+    app.state.turn === app.localColor &&
+    (app.state.status === 'active' || app.state.status === 'check')
+  ) {
+    startClockFor(app.clock, app.localColor, Date.now(), 0);
+    updateClockElementsInPlace();
+  }
 
   if (app.mode === 'tutorial') {
     if (app.tutorialSpec && app.tutorialSpec.expectedCheck(res.move)) {
@@ -638,6 +833,10 @@ function requestAITurn({ skipFiftyFifty = false } = {}) {
   app.aiPlayerBusy = true;
   app.aiPlayerColor = aiColor;
   app.aiSearchStartedAt = performance.now();
+  if (app.mode === 'solo' && app.clock && !app.state.winner) {
+    startClockFor(app.clock, aiColor, Date.now(), 0);
+    updateClockElementsInPlace();
+  }
   const reqId = ++app.aiPlayerReqId;
   render();
 
@@ -679,6 +878,9 @@ function disconnectWs() {
   app.playerToken = null;
   app.signedSnapshot = null;
   app.penaltyOffer = null;
+  app.clock = null;
+  app.serverClockOffset = 0;
+  stopClockTicker();
 }
 
 function flushWsQueue() {
@@ -822,7 +1024,7 @@ function createOnlineRoom() {
   wsReconnectBlocked = false;
   connectWs(() => {
     app.mode = 'multiplayer';
-    app.ws.send(JSON.stringify({ type: 'create_room' }));
+    app.ws.send(JSON.stringify({ type: 'create_room', timeControl: app.timeControl }));
   });
 }
 
@@ -870,11 +1072,39 @@ function handleWsMessage(msg) {
     return;
   }
 
+  if (msg.type === 'clock_sync') {
+    if (msg.clock) {
+      app.clock = msg.clock;
+      if (typeof msg.serverNow === 'number') {
+        app.serverClockOffset = msg.serverNow - Date.now();
+      }
+      ensureClockTicker();
+      updateClockElementsInPlace();
+    }
+    return;
+  }
+
+  if (msg.type === 'timeout_event') {
+    const iLost = msg.loser === app.localColor;
+    showToast(app.t(iLost ? 'timeoutLostToast' : 'timeoutWonToast'), 4200);
+    return;
+  }
+
   if (msg.type === 'room_state') {
     app.state = msg.state;
     app.presence = msg.presence || app.presence;
     app.penaltyOffer = msg.penaltyOffer;
     app.signedSnapshot = msg.snapshot;
+    if (msg.clock) {
+      app.clock = msg.clock;
+      if (typeof msg.serverNow === 'number') {
+        app.serverClockOffset = msg.serverNow - Date.now();
+      }
+      ensureClockTicker();
+    } else if (msg.clock === null) {
+      app.clock = null;
+      stopClockTicker();
+    }
     try {
       if (msg.roomCode && msg.snapshot) {
         localStorage.setItem(`pokechess_snap_${msg.roomCode}`, JSON.stringify(msg.snapshot));
@@ -969,6 +1199,13 @@ function handleWsMessage(msg) {
 
   if (msg.type === 'penalty_shot_scored') {
     app.penaltyMessage = msg.scored ? app.t('penalty.hitKing') : app.t('penalty.missKing');
+    if (msg.clock) {
+      app.clock = msg.clock;
+      if (typeof msg.serverNow === 'number') {
+        app.serverClockOffset = msg.serverNow - Date.now();
+      }
+      ensureClockTicker();
+    }
     if (msg.penalty) {
       syncRemotePenalty(msg.penalty);
     }
@@ -1085,6 +1322,9 @@ function openLocalPenalty(reason, initiatedBy, isPractice = false) {
   app.penaltyOpen = true;
   const penaltyMode = isPractice ? 'practice' : app.mode === 'aivsai' ? 'aivsai' : 'solo';
   const shooterIsAI = penaltyMode !== 'practice' && isColorControlledByAI(initiatedBy);
+  if (penaltyMode === 'solo' && app.clock) {
+    pauseClock(app.clock, Date.now(), 'penalty_transition');
+  }
   app.penaltyMessage = shooterIsAI ? app.t('penalty.aiAiming') : app.t('penalty.dragHint');
   app.penaltySession = {
     mode: penaltyMode,
@@ -1161,6 +1401,10 @@ function mountPenalty3D() {
   const isMyShot = s.mode === 'practice' || (!shooterIsAI && s.currentShooter === app.localColor);
   app.penaltyController = new Penalty3D(container, {
     onShotLaunch: (payload) => {
+      if (s.mode === 'solo' && app.clock) {
+        pauseClock(app.clock, Date.now(), 'penalty_flight');
+        updateClockElementsInPlace();
+      }
       if (s.mode === 'multiplayer') {
         sendWs({ type: 'penalty_shot_launch', ...payload });
       }
@@ -1181,6 +1425,9 @@ function mountPenalty3D() {
     kingZ: s.kingZ ?? -3.2,
     interactive: isMyShot,
   });
+  if (s.mode === 'solo' && app.clock && isMyShot) {
+    startClockFor(app.clock, s.currentShooter, Date.now(), 300);
+  }
   renderPenaltyHud();
   if (shooterIsAI) {
     app.penaltyController.scheduleAIShot();
@@ -1233,16 +1480,20 @@ function advanceLocalPenalty(result) {
 
   if (s.shotsRemaining[shooter] > 0) {
     const shooterIsAI = s.mode !== 'practice' && s.mode !== 'multiplayer' && isColorControlledByAI(shooter);
-    renderPenaltyHud();
     if (!shooterIsAI && shooter === app.localColor) {
+      if (s.mode === 'solo' && app.clock) startClockFor(app.clock, shooter, Date.now(), 0);
       app.penaltyController?.setInteractive(true);
     } else {
+      if (s.mode === 'solo' && app.clock) pauseClock(app.clock, Date.now(), 'penalty_transition');
       app.penaltyController?.scheduleAIShot();
     }
+    renderPenaltyHud();
     return;
   }
 
-  // Batch finished — transition stage
+  // Batch finished — transition stage (keep clock paused during 900ms reset)
+  if (s.mode === 'solo' && app.clock) pauseClock(app.clock, Date.now(), 'penalty_transition');
+
   const nextStage = () => {
     if (s.turnStage === 'first') {
       s.turnStage = 'second';
@@ -1308,6 +1559,9 @@ function advanceLocalPenalty(result) {
       kingZ: -3.2,
       interactive: isMy,
     });
+    if (s.mode === 'solo' && app.clock && isMy) {
+      startClockFor(app.clock, s.currentShooter, Date.now(), 0);
+    }
     app.penaltyMessage = isMy ? app.t('penalty.dragHint') : app.t('penalty.aiAiming');
     renderPenaltyHud();
     if (nextIsAI) {
@@ -1324,6 +1578,18 @@ function finishLocalPenalty() {
   if (s.reason === 'contest') {
     const won = s.winner === s.initiatedBy;
     app.state = resolveContestResult(app.state, s.initiatedBy, won);
+    if (app.mode === 'solo' && app.clock) {
+      if (app.state.status === 'active' || app.state.status === 'check') {
+        if (app.state.turn === app.localColor) {
+          startClockFor(app.clock, app.localColor, Date.now(), 0);
+        } else {
+          pauseClock(app.clock, Date.now(), 'animation');
+        }
+      } else {
+        pauseClock(app.clock, Date.now(), 'gameover');
+        stopClockTicker();
+      }
+    }
     showToast(app.t(won ? 'contestWon' : 'contestLost'), 3600);
     if (won) {
       app.statusNotice = { text: app.t('bannedMoveNotice'), tone: 'normal' };
@@ -1335,6 +1601,10 @@ function finishLocalPenalty() {
     app.state.status = 'penalty_win';
     app.state.winner = s.winner;
     app.state.winReason = 'penalty';
+    if (app.mode === 'solo' && app.clock) {
+      pauseClock(app.clock, Date.now(), 'gameover');
+      stopClockTicker();
+    }
   }
   render();
 }
@@ -1533,6 +1803,7 @@ function renderLanding() {
             <button class="diff-chip ${app.difficulty === 'standard' ? 'active' : ''}" data-diff="standard">${escapeHtml(app.t('diffStandard'))}</button>
             <button class="diff-chip ${app.difficulty === 'master' ? 'active' : ''}" data-diff="master">${escapeHtml(app.t('diffMaster'))}</button>
           </div>
+          ${renderTimeControlSelector()}
           <button id="btn-start-solo" class="primary-btn">${escapeHtml(app.t('singlePlayer'))}</button>
         </article>
 
@@ -1551,6 +1822,7 @@ function renderLanding() {
           <div class="mode-icon">🔗</div>
           <h2>${escapeHtml(app.t('multiplayer'))}</h2>
           <p>${escapeHtml(app.t('multiplayerDesc'))}</p>
+          ${renderTimeControlSelector()}
           <button id="btn-create-room" class="primary-btn">${escapeHtml(app.t('createRoomBtn'))}</button>
           <div class="join-row">
             <input id="input-room-code" class="join-input" maxlength="8" placeholder="${escapeHtml(app.t('joinRoomPlaceholder'))}" />
@@ -1626,7 +1898,7 @@ function renderGameWorkspace() {
   const oppTurn = s.turn === oppColor && isActive;
   const showSettlement = app.mode !== 'tutorial' && !isWatch && canOfferPenaltySettlement(s);
   const canContest = app.mode !== 'tutorial' && !isWatch && canContestLastMove(s, app.localColor);
-  const isGameOver = ['checkmate', 'stalemate', 'penalty_win', 'resigned'].includes(s.status);
+  const isGameOver = ['checkmate', 'stalemate', 'penalty_win', 'resigned', 'timeout'].includes(s.status);
 
   return `
     <main class="game-shell">
@@ -1638,6 +1910,7 @@ function renderGameWorkspace() {
           <div class="room-bar">
             <div>
               ${escapeHtml(app.t('roomLabel'))}: <span class="room-code-tag">${app.roomCode}</span>
+              ${app.clock ? `<span class="tc-room-pill">${escapeHtml(timeControlRoomLabel(app.clock.controlId))}</span>` : ''}
               ${!app.presence.bJoined ? `<span style="margin-left:8px;color:#93c5fd;">${escapeHtml(app.t('waitingFriend'))}</span>` : ''}
             </div>
             <button id="btn-copy-link" class="pill-btn">${app.linkCopied ? '✅ ' + escapeHtml(app.t('linkCopied')) : '📋 ' + escapeHtml(app.t('copyLink'))}</button>
@@ -1653,9 +1926,12 @@ function renderGameWorkspace() {
               ${s.hands[oppColor].map((c) => `<span class="opp-card-pip" title="${escapeHtml(app.t(`pieces.${c}.name`))}"><img src="${POKEMON_CARD_ART[c]}" alt="" /></span>`).join('')}
             </div>
           </div>
-          <span class="turn-badge ${s.status === 'check' && oppTurn ? 'check' : oppTurn ? 'live' : ''}">
-            ${s.status === 'check' && oppTurn ? escapeHtml(app.t('checkAlert')) : app.aiPlayerBusy && oppTurn ? escapeHtml(app.t('aiThinking')) : oppTurn ? escapeHtml(isWatch ? app.t('aiBlackLabel') : app.t('oppTurn')) : ''}
-          </span>
+          <div class="player-strip-right">
+            <span class="turn-badge ${s.status === 'check' && oppTurn ? 'check' : oppTurn ? 'live' : ''}">
+              ${s.status === 'check' && oppTurn ? escapeHtml(app.t('checkAlert')) : app.aiPlayerBusy && oppTurn ? escapeHtml(app.t('aiThinking')) : oppTurn ? escapeHtml(isWatch ? app.t('aiBlackLabel') : app.t('oppTurn')) : ''}
+            </span>
+            ${renderClockBadgeHtml(oppColor)}
+          </div>
         </div>
 
         ${renderContextualBanner()}
@@ -1680,9 +1956,12 @@ function renderGameWorkspace() {
               </div>
             ` : ''}
           </div>
-          <span class="turn-badge ${s.status === 'check' && myTurn ? 'check' : myTurn ? 'live' : ''}">
-            ${s.status === 'check' && myTurn ? escapeHtml(app.t('checkAlert')) : isWatch && app.aiPlayerBusy && myTurn ? escapeHtml(app.t('aiThinking')) : myTurn ? escapeHtml(isWatch ? app.t('aiWhiteLabel') : app.t('yourTurn')) : ''}
-          </span>
+          <div class="player-strip-right">
+            <span class="turn-badge ${s.status === 'check' && myTurn ? 'check' : myTurn ? 'live' : ''}">
+              ${s.status === 'check' && myTurn ? escapeHtml(app.t('checkAlert')) : isWatch && app.aiPlayerBusy && myTurn ? escapeHtml(app.t('aiThinking')) : myTurn ? escapeHtml(isWatch ? app.t('aiWhiteLabel') : app.t('yourTurn')) : ''}
+            </span>
+            ${renderClockBadgeHtml(app.localColor)}
+          </div>
         </div>
 
         ${app.penaltyOffer && app.penaltyOffer.from !== app.localColor ? `
@@ -1883,6 +2162,7 @@ function renderContextualBanner() {
 function renderGameOverCard(canContest) {
   const s = app.state;
   const titleKey =
+    s.status === 'timeout' ? 'timeoutTitle' :
     s.status === 'checkmate' ? 'checkmateTitle' :
     s.status === 'stalemate' ? 'stalemateTitle' :
     s.status === 'penalty_win' ? 'penaltyWinTitle' : 'resignTitle';
@@ -2348,6 +2628,15 @@ function renderPenaltyHud() {
   if (!hud || !foot || !s) return;
 
   const reasonKey = s.reason === 'contest' ? 'penalty.reasonContest' : s.reason === 'settlement' ? 'penalty.reasonSettlement' : 'penalty.reasonPractice';
+  const wClockInfo = app.clock && s.mode !== 'practice' ? getClockDisplayState(app.clock, 'w', getSyncedNow()) : null;
+  const bClockInfo = app.clock && s.mode !== 'practice' ? getClockDisplayState(app.clock, 'b', getSyncedNow()) : null;
+  const penClockHtml = (color, info) => {
+    if (!info) return '';
+    const cls = ['penalty-clock-pill', info.isLow && !info.isCritical ? 'low' : '', info.isCritical ? 'critical' : '', info.isFlagged ? 'flagged' : ''].filter(Boolean).join(' ');
+    const icon = info.isPaused ? '⏸' : '⏱';
+    return `<span class="${cls}" data-penalty-clock="${color}">${icon} ${escapeHtml(info.text)}</span>`;
+  };
+
   hud.innerHTML = `
     <div class="penalty-hud">
       <div>
@@ -2355,8 +2644,8 @@ function renderPenaltyHud() {
         ${s.overtime ? `<span class="hp-chip" style="margin-left:8px;border-color:#ef4444;color:#fca5a5;">${escapeHtml(app.t('penalty.overtimeLabel'))}</span>` : ''}
       </div>
       <div class="penalty-score-box">
-        <span class="score-pill ${s.currentShooter === 'w' ? 'active' : ''}">♔ ${escapeHtml(app.t('white'))}: ${s.scores.w}</span>
-        ${s.mode !== 'practice' ? `<span class="score-pill ${s.currentShooter === 'b' ? 'active' : ''}">♚ ${escapeHtml(app.t('black'))}: ${s.scores.b}</span>` : ''}
+        <span class="score-pill ${s.currentShooter === 'w' ? 'active' : ''}">♔ ${escapeHtml(app.t('white'))}: ${s.scores.w}${penClockHtml('w', wClockInfo)}</span>
+        ${s.mode !== 'practice' ? `<span class="score-pill ${s.currentShooter === 'b' ? 'active' : ''}">♚ ${escapeHtml(app.t('black'))}: ${s.scores.b}${penClockHtml('b', bClockInfo)}</span>` : ''}
       </div>
       <div style="font-size:0.84rem;">
         ${escapeHtml(app.t('penalty.shotsLeft'))}: <strong>${s.shotsRemaining[s.currentShooter]}</strong>
@@ -2434,6 +2723,13 @@ function bindDomEvents() {
   document.querySelectorAll('[data-diff]').forEach((btn) => {
     btn.addEventListener('click', () => {
       app.difficulty = btn.dataset.diff;
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-tc]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      app.timeControl = saveTimeControl(btn.dataset.tc);
       render();
     });
   });
@@ -2580,6 +2876,8 @@ function bindDomEvents() {
       app.state.status = 'resigned';
       app.state.winner = oppositeColor(app.localColor);
       app.state.winReason = 'resign';
+      if (app.clock) pauseClock(app.clock, Date.now(), 'gameover');
+      stopClockTicker();
       render();
     }
   });

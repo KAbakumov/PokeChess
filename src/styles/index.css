@@ -1631,3 +1631,149 @@ button:disabled {
     height: 4px;
   }
 }
+
+/* ---------- Time Controls & Chess/Penalty Clocks ---------- */
+.tc-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  width: 100%;
+}
+
+.tc-chip {
+  padding: 6px 4px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.tc-chip:hover {
+  border-color: var(--border-brass);
+  color: var(--text-primary);
+}
+
+.tc-chip.active {
+  background: rgba(234, 179, 8, 0.18);
+  border-color: var(--gold);
+  color: var(--gold-soft);
+  font-weight: 700;
+}
+
+.tc-label {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin-bottom: -4px;
+  text-align: left;
+  width: 100%;
+}
+
+.tc-room-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(234, 179, 8, 0.14);
+  border: 1px solid rgba(234, 179, 8, 0.35);
+  color: var(--gold-soft);
+  font-size: 0.72rem;
+  font-weight: 700;
+  margin-left: 6px;
+}
+
+.player-strip-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.clock-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 72px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: #17120e;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.96rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.clock-badge.running {
+  background: #2e2418;
+  border-color: var(--gold);
+  color: #fef08a;
+  box-shadow: 0 0 0 1px rgba(234, 179, 8, 0.25);
+}
+
+.clock-badge.paused {
+  opacity: 0.85;
+  border-style: dashed;
+}
+
+.clock-badge.low {
+  background: #3b2314;
+  border-color: #f59e0b;
+  color: #fde68a;
+}
+
+.clock-badge.critical,
+.clock-badge.flagged {
+  background: #451212;
+  border-color: #ef4444;
+  color: #fecaca;
+}
+
+.clock-badge.critical.running {
+  animation: clockPulse 0.8s ease-in-out infinite;
+}
+
+@keyframes clockPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.5); }
+  50% { box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.15); }
+}
+
+.penalty-clock-pill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.85rem;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.35);
+  margin-left: 6px;
+}
+
+.penalty-clock-pill.low {
+  color: #fde68a;
+}
+
+.penalty-clock-pill.critical,
+.penalty-clock-pill.flagged {
+  color: #fca5a5;
+}
+
+@media (max-width: 480px) {
+  .clock-badge {
+    min-width: 62px;
+    font-size: 0.86rem;
+    padding: 3px 7px;
+  }
+}

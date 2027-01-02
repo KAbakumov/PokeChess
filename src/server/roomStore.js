@@ -8,6 +8,11 @@ import {
   createInitialState,
   serializeStatePublic,
 } from '../engine/gameEngine.js';
+import {
+  DEFAULT_TIME_CONTROL,
+  cloneClock,
+  createClock,
+} from '../engine/gameClock.js';
 
 const MAX_ROOMS_DEFAULT = 500;
 const MAX_PERSIST_SNAPSHOT_BYTES = 200_000;
@@ -98,6 +103,7 @@ export function createRoomStore({
             },
             penalty: r.penalty || null,
             penaltyOffer: r.penaltyOffer || null,
+            clock: r.clock ? cloneClock(r.clock) : null,
             createdAt: r.createdAt || Date.now(),
             updatedAt: r.updatedAt || Date.now(),
           });
@@ -147,6 +153,7 @@ export function createRoomStore({
           },
           penalty: r.penalty || null,
           penaltyOffer: r.penaltyOffer || null,
+          clock: r.clock || null,
           createdAt: r.createdAt,
           updatedAt: r.updatedAt,
         })),
@@ -209,7 +216,7 @@ export function createRoomStore({
     return false;
   }
 
-  function createRoom(ws) {
+  function createRoom(ws, timeControl = DEFAULT_TIME_CONTROL) {
     const code = generateRoomCode();
     const token = generateToken();
     const now = Date.now();
@@ -222,6 +229,7 @@ export function createRoomStore({
       },
       penalty: null,
       penaltyOffer: null,
+      clock: createClock(timeControl),
       createdAt: now,
       updatedAt: now,
     };
@@ -253,6 +261,7 @@ export function createRoomStore({
       },
       penalty: verified.penalty || null,
       penaltyOffer: verified.penaltyOffer || null,
+      clock: verified.clock ? cloneClock(verified.clock) : null,
       createdAt: verified.createdAt || now,
       updatedAt: now,
     };
@@ -381,6 +390,7 @@ export function createRoomStore({
       },
       penalty: room.penalty || null,
       penaltyOffer: room.penaltyOffer || null,
+      clock: room.clock || null,
       createdAt: room.createdAt,
     });
     return {
@@ -390,6 +400,8 @@ export function createRoomStore({
       presence,
       penalty: room.penalty,
       penaltyOffer: room.penaltyOffer,
+      clock: room.clock || null,
+      serverNow: Date.now(),
       canOfferSettlement: canOfferPenaltySettlement(room.state),
       snapshot,
     };
